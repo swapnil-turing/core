@@ -12,6 +12,18 @@ if TYPE_CHECKING:
     from .core import Context
 
 
+# Internal cache for lazily imported callables used by this module only.
+#
+# Rationale:
+# - Avoids importing translation helpers at module import time to reduce
+#   import-time side effects and potential import cycles.
+# - Keeps a stable reference once imported without re-importing on each call.
+#
+# IMPORTANT: This is not a general-purpose registry. Do not add unrelated
+# functions here. The only supported key currently is
+# "async_get_exception_message". If you need caching elsewhere, create a
+# dedicated cache in that module or use hass.data appropriately.
+
 _function_cache: dict[str, Callable[[str, str, dict[str, str] | None], str]] = {}
 
 
