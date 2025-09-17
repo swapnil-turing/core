@@ -15,33 +15,68 @@ if TYPE_CHECKING:
 
 
 def _class_fields(cls: type, kw_only: bool) -> list[tuple[str, Any, Any]]:
-    """Return a list of dataclass fields.
+    """Return a list of dataclass fields without using private dataclasses APIs.
 
-    Extracted from dataclasses._process_class.
+    This processes the class-level annotations and attributes to build field
+    specifiers compatible with dataclasses.make_dataclass. It supports the
+    KW_ONLY sentinel (even under from __future__ import annotations).
     """
     cls_annotations = cls.__dict__.get("__annotations__", {})
 
-    cls_fields: list[dataclasses.Field[Any]] = []
+    def _is_kw_only_marker(annotation: Any) -> bool:
+        # Direct object identity (when annotations are evaluated)
+        if annotation is dataclasses.KW_ONLY:
+            return True
+        # Common string forms under "from __future__ import annotations"
+        if isinstance(annotation, str):
+            ann = annotation.strip()
+            if ann == "KW_ONLY" or ann.endswith(".KW_ONLY"):
+                return True
+        return False
 
-    _dataclasses = sys.modules[dataclasses.__name__]
-    for name, _type in cls_annotations.items():
-        # See if this is a marker to change the value of kw_only.
-        if dataclasses._is_kw_only(type, _dataclasses) or (  # type: ignore[attr-defined]  # noqa: SLF001
-            isinstance(_type, str)
-            and dataclasses._is_type(  # type: ignore[attr-defined]  # noqa: SLF001
-                _type,
-                cls,
-                _dataclasses,
-                dataclasses.KW_ONLY,
-                dataclasses._is_kw_only,  # type: ignore[attr-defined]  # noqa: SLF001
+    def _copy_field_with_kw_only(f: dataclasses.Field[Any], kw: bool) -> dataclasses.Field[Any]:
+        # Preserve as much of the public Field configuration as possible.
+        params: dict[str, Any] = {
+            "init": f.init,
+            "repr": f.repr,
+            "hash": f.hash,
+            "compare": f.compare,
+            "metadata": f.metadata,
+            "kw_only": kw,
+        }
+        if f.default is not dataclasses.MISSING:
+            params["default"] = f.default
+        if getattr(f, "default_factory", dataclasses.MISSING) is not dataclasses.MISSING:
+            params["default_factory"] = f.default_factory  # type: ignore[attr-defined]
+        return dataclasses.field(**params)
+
+    fields_out: list[tuple[str, Any, Any]] = []
+    kw_only_current = kw_only
+
+    for name, annotation in cls_annotations.items():
+        # Handle KW_ONLY marker which switches following fields to kw-only
+        if _is_kw_only_marker(annotation):
+            kw_only_current = True
+            continue
+
+        # Determine default/default_factory or Field spec from the class dict
+        default_attr = cls.__dict__.get(name, dataclasses.MISSING)
+
+        if isinstance(default_attr, dataclasses.Field):
+            field_spec: Any = (
+                _copy_field_with_kw_only(default_attr, True)
+                if kw_only_current and not getattr(default_attr, "kw_only", False)
+                else default_attr
             )
-        ):
-            kw_only = True
         else:
-            # Otherwise it's a field of some type.
-            cls_fields.append(dataclasses._get_field(cls, name, _type, kw_only))  # type: ignore[attr-defined]  # noqa: SLF001
+            if default_attr is dataclasses.MISSING:
+                field_spec = dataclasses.field(kw_only=kw_only_current)
+            else:
+                field_spec = dataclasses.field(default=default_attr, kw_only=kw_only_current)
 
-    return [(field.name, field.type, field) for field in cls_fields]
+        fields_out.append((name, annotation, field_spec))
+
+    return fields_out
 
 
 @dataclass_transform(
