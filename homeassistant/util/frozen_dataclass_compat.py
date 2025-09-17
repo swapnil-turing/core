@@ -87,17 +87,7 @@ class FrozenOrThawed(type):
         class will be a real dataclass, i.e. it's decorated with @dataclass.
         """
         if not namespace["_FrozenOrThawed__frozen_or_thawed"]:
-            # This class is a real dataclass, optionally inject the parent's annotations
-            if all(dataclasses.is_dataclass(base) for base in bases):
-                # All direct parents are dataclasses, rely on dataclass inheritance
-                return
-            # Parent is not a dataclass, inject all parents' annotations
-            annotations: dict = {}
-            for parent in cls.__mro__[::-1]:
-                if parent is object:
-                    continue
-                annotations |= parent.__annotations__
-            cls.__annotations__ = annotations
+            # This class is a real dataclass; rely on normal dataclass behavior and inheritance.
             return
 
         # First try without setting the kw_only flag, and if that fails, try setting it
