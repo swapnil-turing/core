@@ -137,6 +137,10 @@ class ConditionError(HomeAssistantError):
         """Return indentation."""
         return "  " * indent + message
 
+    def _format_output(self, indent: int, message: str) -> Generator[str]:
+        """Yield an indented message."""
+        yield self._indent(indent, message)
+
     def output(self, indent: int) -> Generator[str]:
         """Yield an indented representation."""
         raise NotImplementedError
@@ -155,7 +159,7 @@ class ConditionErrorMessage(ConditionError):
 
     def output(self, indent: int) -> Generator[str]:
         """Yield an indented representation."""
-        yield self._indent(indent, f"In '{self.type}' condition: {self.message}")
+        yield from self._format_output(indent, f"In '{self.type}' condition: {self.message}")
 
 
 @dataclass(slots=True)
@@ -171,13 +175,13 @@ class ConditionErrorIndex(ConditionError):
 
     def output(self, indent: int) -> Generator[str]:
         """Yield an indented representation."""
+        prefix = f"In '{self.type}'"
         if self.total > 1:
-            yield self._indent(
-                indent, f"In '{self.type}' (item {self.index + 1} of {self.total}):"
-            )
+            message = f"{prefix} (item {self.index + 1} of {self.total}):"
         else:
-            yield self._indent(indent, f"In '{self.type}':")
+            message = f"{prefix}:"
 
+        yield from self._format_output(indent, message)
         yield from self.error.output(indent + 1)
 
 
