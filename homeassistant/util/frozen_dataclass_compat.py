@@ -55,11 +55,13 @@ class FrozenOrThawed(type):
     This allows child classes to be either mutable or frozen dataclasses.
     """
 
-    def _make_dataclass(cls, name: str, bases: tuple[type, ...], kw_only: bool) -> None:
+    def _make_dataclass(
+        cls, name: str, bases: tuple[type, ...], kw_only: bool, frozen: bool
+    ) -> None:
         class_fields = _class_fields(cls, kw_only)
         dataclass_bases = [getattr(base, "_dataclass", base) for base in bases]
         cls._dataclass = dataclasses.make_dataclass(
-            name, class_fields, bases=tuple(dataclass_bases), frozen=True
+            name, class_fields, bases=tuple(dataclass_bases), frozen=frozen
         )
 
     def __new__(
@@ -67,10 +69,16 @@ class FrozenOrThawed(type):
         name: str,
         bases: tuple[type, ...],
         namespace: dict[Any, Any],
-        frozen_or_thawed: bool = False,
+        frozen_or_thawed: Any = False,
         **kwargs: Any,
     ) -> Any:
-        """Pop frozen_or_thawed and store it in the namespace."""
+        """Pop frozen_or_thawed and store it in the namespace.
+
+        Accepts:
+        - True or "frozen": auto-create a frozen dataclass
+        - "thawed" or "mutable": auto-create a mutable dataclass
+        - False (default): treat class as a real @dataclass (no auto creation)
+        """
         namespace["_FrozenOrThawed__frozen_or_thawed"] = frozen_or_thawed
         return super().__new__(mcs, name, bases, namespace)
 
@@ -101,10 +109,17 @@ class FrozenOrThawed(type):
             return
 
         # First try without setting the kw_only flag, and if that fails, try setting it
+        # Determine whether to create a frozen or mutable dataclass based on frozen_or_thawed
+        _mode = namespace["_FrozenOrThawed__frozen_or_thawed"]
+        _frozen_flag: bool
+        if isinstance(_mode, str):
+            _frozen_flag = _mode.lower() not in ("thawed", "mutable")
+        else:
+            _frozen_flag = bool(_mode)
         try:
-            cls._make_dataclass(name, bases, False)
+            cls._make_dataclass(name, bases, False, _frozen_flag)
         except TypeError:
-            cls._make_dataclass(name, bases, True)
+            cls._make_dataclass(name, bases, True, _frozen_flag)
 
         def __new__(*args: Any, **kwargs: Any) -> object:
             """Create a new instance.
