@@ -12,6 +12,18 @@ if TYPE_CHECKING:
     from .core import Context
 
 
+# Internal cache for expensive function imports used in exception message generation.
+# This is a performance optimization to avoid repeated imports of translation functions.
+#
+# DO NOT use this cache for storing application data, configuration, or any other
+# persistent state. This cache is specifically for internal function imports only.
+#
+# Key guidelines for contributors:
+# - Only use for caching expensive function imports (like translation functions)
+# - Never store user data, configuration, or application state here
+# - Always check if function exists in cache before adding
+# - Functions should be idempotent and stateless
+# - This cache is not thread-safe and should only be used in single-threaded contexts
 _function_cache: dict[str, Callable[[str, str, dict[str, str] | None], str]] = {}
 
 
@@ -72,6 +84,8 @@ class HomeAssistantError(Exception):
             assert self.translation_key is not None
             assert self.translation_domain is not None
 
+        # Use the internal function cache to avoid repeated imports of the translation function.
+        # This is the only approved use case for _function_cache - importing expensive functions.
         if "async_get_exception_message" not in _function_cache:
             _function_cache["async_get_exception_message"] = (
                 import_async_get_exception_message()
