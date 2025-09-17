@@ -321,3 +321,193 @@ class DependencyError(HomeAssistantError):
             f"Could not setup dependencies: {', '.join(failed_dependencies)}",
         )
         self.failed_dependencies = failed_dependencies
+
+
+class ErrorFactory:
+    """Factory for creating common Home Assistant exceptions."""
+
+    @staticmethod
+    def service_not_found(domain: str, service: str) -> ServiceNotFound:
+        """Create a ServiceNotFound exception."""
+        return ServiceNotFound(domain, service)
+
+    @staticmethod
+    def service_not_supported(domain: str, service: str, entity_id: str) -> ServiceNotSupported:
+        """Create a ServiceNotSupported exception."""
+        return ServiceNotSupported(domain, service, entity_id)
+
+    @staticmethod
+    def unauthorized(
+        context: Context | None = None,
+        user_id: str | None = None,
+        entity_id: str | None = None,
+        config_entry_id: str | None = None,
+        perm_category: str | None = None,
+        permission: str | None = None,
+    ) -> Unauthorized:
+        """Create an Unauthorized exception."""
+        return Unauthorized(
+            context=context,
+            user_id=user_id,
+            entity_id=entity_id,
+            config_entry_id=config_entry_id,
+            perm_category=perm_category,
+            permission=permission,
+        )
+
+    @staticmethod
+    def unknown_user() -> UnknownUser:
+        """Create an UnknownUser exception."""
+        return UnknownUser()
+
+    @staticmethod
+    def config_entry_error(
+        message: str | None = None,
+        translation_domain: str | None = None,
+        translation_key: str | None = None,
+        translation_placeholders: dict[str, str] | None = None,
+    ) -> ConfigEntryError:
+        """Create a ConfigEntryError exception."""
+        return ConfigEntryError(
+            message or "Config entry error",
+            translation_domain=translation_domain,
+            translation_key=translation_key,
+            translation_placeholders=translation_placeholders,
+        )
+
+    @staticmethod
+    def config_entry_not_ready(
+        message: str | None = None,
+        translation_domain: str | None = None,
+        translation_key: str | None = None,
+        translation_placeholders: dict[str, str] | None = None,
+    ) -> ConfigEntryNotReady:
+        """Create a ConfigEntryNotReady exception."""
+        return ConfigEntryNotReady(
+            message or "Config entry not ready",
+            translation_domain=translation_domain,
+            translation_key=translation_key,
+            translation_placeholders=translation_placeholders,
+        )
+
+    @staticmethod
+    def config_entry_auth_failed(
+        message: str | None = None,
+        translation_domain: str | None = None,
+        translation_key: str | None = None,
+        translation_placeholders: dict[str, str] | None = None,
+    ) -> ConfigEntryAuthFailed:
+        """Create a ConfigEntryAuthFailed exception."""
+        return ConfigEntryAuthFailed(
+            message or "Config entry authentication failed",
+            translation_domain=translation_domain,
+            translation_key=translation_key,
+            translation_placeholders=translation_placeholders,
+        )
+
+    @staticmethod
+    def platform_not_ready(
+        message: str | None = None,
+        translation_domain: str | None = None,
+        translation_key: str | None = None,
+        translation_placeholders: dict[str, str] | None = None,
+    ) -> PlatformNotReady:
+        """Create a PlatformNotReady exception."""
+        return PlatformNotReady(
+            message or "Platform not ready",
+            translation_domain=translation_domain,
+            translation_key=translation_key,
+            translation_placeholders=translation_placeholders,
+        )
+
+    @staticmethod
+    def template_error(exception: Exception | str) -> TemplateError:
+        """Create a TemplateError exception."""
+        return TemplateError(exception)
+
+    @staticmethod
+    def invalid_entity_format(entity_id: str) -> InvalidEntityFormatError:
+        """Create an InvalidEntityFormatError exception."""
+        return InvalidEntityFormatError(f"Invalid entity format: {entity_id}")
+
+    @staticmethod
+    def no_entity_specified() -> NoEntitySpecifiedError:
+        """Create a NoEntitySpecifiedError exception."""
+        return NoEntitySpecifiedError("No entity specified")
+
+    @staticmethod
+    def invalid_state(state: str) -> InvalidStateError:
+        """Create an InvalidStateError exception."""
+        return InvalidStateError(f"Invalid state: {state}")
+
+    @staticmethod
+    def max_length_exceeded(
+        value: EventType[Any] | str, property_name: str, max_length: int
+    ) -> MaxLengthExceeded:
+        """Create a MaxLengthExceeded exception."""
+        return MaxLengthExceeded(value, property_name, max_length)
+
+    @staticmethod
+    def dependency_error(failed_dependencies: list[str]) -> DependencyError:
+        """Create a DependencyError exception."""
+        return DependencyError(failed_dependencies)
+
+    @staticmethod
+    def service_validation_error(
+        message: str | None = None,
+        translation_domain: str | None = None,
+        translation_key: str | None = None,
+        translation_placeholders: dict[str, str] | None = None,
+    ) -> ServiceValidationError:
+        """Create a ServiceValidationError exception."""
+        return ServiceValidationError(
+            message or "Service validation error",
+            translation_domain=translation_domain,
+            translation_key=translation_key,
+            translation_placeholders=translation_placeholders,
+        )
+
+    @staticmethod
+    def config_validation_error(
+        message_translation_key: str,
+        exceptions: list[Exception],
+        translation_domain: str | None = None,
+        translation_placeholders: dict[str, str] | None = None,
+    ) -> ConfigValidationError:
+        """Create a ConfigValidationError exception."""
+        return ConfigValidationError(
+            message_translation_key,
+            exceptions,
+            translation_domain=translation_domain,
+            translation_placeholders=translation_placeholders,
+        )
+
+    @staticmethod
+    def integration_error(
+        message: str | None = None,
+        translation_domain: str | None = None,
+        translation_key: str | None = None,
+        translation_placeholders: dict[str, str] | None = None,
+    ) -> IntegrationError:
+        """Create an IntegrationError exception."""
+        return IntegrationError(
+            message or "Integration error",
+            translation_domain=translation_domain,
+            translation_key=translation_key,
+            translation_placeholders=translation_placeholders,
+        )
+
+    @staticmethod
+    def home_assistant_error(
+        message: str | None = None,
+        translation_domain: str | None = None,
+        translation_key: str | None = None,
+        translation_placeholders: dict[str, str] | None = None,
+    ) -> HomeAssistantError:
+        """Create a HomeAssistantError exception."""
+        return HomeAssistantError(
+            message or "Home Assistant error",
+            translation_domain=translation_domain,
+            translation_key=translation_key,
+            translation_placeholders=translation_placeholders,
+        )
