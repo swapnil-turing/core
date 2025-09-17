@@ -56,6 +56,40 @@ In 'box' (item 2 of 2):
     )
 
 
+def test_deeply_nested_condition_error() -> None:
+    """Test deeply nested ConditionError performance and formatting."""
+
+    def create_deeply_nested_error(depth: int = 10) -> ConditionErrorContainer:
+        """Create a deeply nested ConditionError structure."""
+        if depth == 0:
+            return ConditionErrorMessage("leaf", "This is a leaf error message")
+
+        # Create nested structure
+        inner_error = create_deeply_nested_error(depth - 1)
+        return ConditionErrorContainer(
+            f"level_{depth}",
+            errors=[
+                ConditionErrorIndex(f"item_at_depth_{depth}", index=0, total=1, error=inner_error)
+            ]
+        )
+
+    # Test moderately nested structure
+    deep_error = create_deeply_nested_error(depth=5)
+    result = str(deep_error)
+
+    # Verify the structure is correct
+    assert "level_5" in result
+    assert "level_1" in result
+    assert "leaf" in result
+    assert "This is a leaf error message" in result
+
+    # Test very deeply nested structure (this would be slow with current implementation)
+    very_deep_error = create_deeply_nested_error(depth=15)
+    result_deep = str(very_deep_error)
+    assert "level_15" in result_deep
+    assert "This is a leaf error message" in result_deep
+
+
 @pytest.mark.parametrize(
     ("arg", "expected"),
     [

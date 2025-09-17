@@ -131,6 +131,7 @@ class ConditionError(HomeAssistantError):
     """Error during condition evaluation."""
 
     type: str
+    _cached_str: str | None = None
 
     @staticmethod
     def _indent(indent: int, message: str) -> str:
@@ -142,8 +143,43 @@ class ConditionError(HomeAssistantError):
         raise NotImplementedError
 
     def __str__(self) -> str:
-        """Return string representation."""
-        return "\n".join(list(self.output(indent=0)))
+        """Return string representation using iterative approach to avoid recursion limits."""
+        if self._cached_str is None:
+            # Use iterative approach to avoid recursion limits in deeply nested structures
+            lines = []
+            # Stack holds (error, indent_level) tuples for iterative processing
+            # Use deque for efficient appendleft operations to maintain order
+            from collections import deque
+            queue = deque([(self, 0)])
+
+            while queue:
+                current_error, current_indent = queue.popleft()
+
+                # Process based on the specific error type
+                if isinstance(current_error, ConditionErrorMessage):
+                    # Simple message error
+                    lines.append(self._indent(current_indent, f"In '{current_error.type}' condition: {current_error.message}"))
+
+                elif isinstance(current_error, ConditionErrorIndex):
+                    # Index error with nested error
+                    if current_error.total > 1:
+                        lines.append(self._indent(
+                            current_indent, f"In '{current_error.type}' (item {current_error.index + 1} of {current_error.total}):"
+                        ))
+                    else:
+                        lines.append(self._indent(current_indent, f"In '{current_error.type}':"))
+
+                    # Add the nested error to the queue with increased indent
+                    queue.appendleft((current_error.error, current_indent + 1))
+
+                elif isinstance(current_error, ConditionErrorContainer):
+                    # Container error with multiple sub-errors
+                    # Process errors in reverse order to maintain correct sequence with queue
+                    for item in reversed(current_error.errors):
+                        queue.appendleft((item, current_indent))
+
+            self._cached_str = "\n".join(lines)
+        return self._cached_str
 
 
 @dataclass(slots=True)
