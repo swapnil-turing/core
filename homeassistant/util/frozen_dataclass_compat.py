@@ -55,11 +55,12 @@ class FrozenOrThawed(type):
     This allows child classes to be either mutable or frozen dataclasses.
     """
 
-    def _make_dataclass(cls, name: str, bases: tuple[type, ...], kw_only: bool) -> None:
+    def _make_dataclass(cls, name: str, bases: tuple[type, ...], kw_only: bool, **kwargs: Any) -> None:
         class_fields = _class_fields(cls, kw_only)
         dataclass_bases = [getattr(base, "_dataclass", base) for base in bases]
+        # Pass through additional dataclass keyword arguments like eq, order, slots, etc.
         cls._dataclass = dataclasses.make_dataclass(
-            name, class_fields, bases=tuple(dataclass_bases), frozen=True
+            name, class_fields, bases=tuple(dataclass_bases), frozen=True, **kwargs
         )
 
     def __new__(
@@ -72,6 +73,8 @@ class FrozenOrThawed(type):
     ) -> Any:
         """Pop frozen_or_thawed and store it in the namespace."""
         namespace["_FrozenOrThawed__frozen_or_thawed"] = frozen_or_thawed
+        # Store additional dataclass kwargs for later use
+        namespace["_FrozenOrThawed__dataclass_kwargs"] = kwargs
         return super().__new__(mcs, name, bases, namespace)
 
     def __init__(
@@ -86,6 +89,9 @@ class FrozenOrThawed(type):
         A dataclass will be created if frozen_or_thawed is set, if not we assume the
         class will be a real dataclass, i.e. it's decorated with @dataclass.
         """
+        # Retrieve stored dataclass kwargs from __new__ method
+        dataclass_kwargs = namespace.get("_FrozenOrThawed__dataclass_kwargs", {})
+
         if not namespace["_FrozenOrThawed__frozen_or_thawed"]:
             # This class is a real dataclass, optionally inject the parent's annotations
             if all(dataclasses.is_dataclass(base) for base in bases):
@@ -102,9 +108,9 @@ class FrozenOrThawed(type):
 
         # First try without setting the kw_only flag, and if that fails, try setting it
         try:
-            cls._make_dataclass(name, bases, False)
+            cls._make_dataclass(name, bases, False, **dataclass_kwargs)
         except TypeError:
-            cls._make_dataclass(name, bases, True)
+            cls._make_dataclass(name, bases, True, **dataclass_kwargs)
 
         def __new__(*args: Any, **kwargs: Any) -> object:
             """Create a new instance.
