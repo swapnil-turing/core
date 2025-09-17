@@ -5,12 +5,34 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from collections import OrderedDict
+
 
 from .util.event_type import EventType
 
 if TYPE_CHECKING:
     from .core import Context
 
+
+# Cache for formatted exception messages to avoid repeated translation/formatting
+# for high-frequency, identical errors across instances.
+_EXCEPTION_MESSAGE_CACHE_MAXSIZE = 1024
+_EXCEPTION_MESSAGE_CACHE: OrderedDict[
+    tuple[str, str, tuple[tuple[str, str], ...] | None], str
+] = OrderedDict()
+
+
+def _placeholders_key(
+    translation_placeholders: dict[str, str] | None,
+) -> tuple[tuple[str, str], ...] | None:
+    """Return a hashable key for placeholders (sorted items) or None.
+
+    Sorting ensures different dict insertion orders produce the same cache key.
+    """
+    if not translation_placeholders:
+        return None
+    # Ensure values are strings as annotated; fallback to str() if needed
+    return tuple(sorted((k, str(v)) for k, v in translation_placeholders.items()))
 
 _function_cache: dict[str, Callable[[str, str, dict[str, str] | None], str]] = {}
 
@@ -77,9 +99,29 @@ class HomeAssistantError(Exception):
                 import_async_get_exception_message()
             )
 
-        self._message = _function_cache["async_get_exception_message"](
+        # Build cache key for the formatted exception message
+        placeholders_key = _placeholders_key(self.translation_placeholders)
+        cache_key = (self.translation_domain, self.translation_key, placeholders_key)
+
+        # Fast-path: cached formatted message
+        cached = _EXCEPTION_MESSAGE_CACHE.get(cache_key)
+        if cached is not None:
+            # Maintain LRU ordering
+            _EXCEPTION_MESSAGE_CACHE.move_to_end(cache_key)
+            self._message = cached
+            return self._message
+
+        # Cache miss: resolve and format the message
+        resolved = _function_cache["async_get_exception_message"](
             self.translation_domain, self.translation_key, self.translation_placeholders
         )
+        self._message = resolved
+
+        # Insert into LRU cache and evict if needed
+        _EXCEPTION_MESSAGE_CACHE[cache_key] = resolved
+        if len(_EXCEPTION_MESSAGE_CACHE) > _EXCEPTION_MESSAGE_CACHE_MAXSIZE:
+            _EXCEPTION_MESSAGE_CACHE.popitem(last=False)
+
         return self._message
 
 
