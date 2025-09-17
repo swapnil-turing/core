@@ -1,7 +1,7 @@
-"""Utility to  create classes from which frozen or mutable dataclasses can be derived.
+"""Utility to create classes from which frozen or mutable dataclasses can be derived.
 
-This module enabled a non-breaking transition from mutable to frozen dataclasses
-derived from EntityDescription and sub classes thereof.
+This module enables a non-breaking transition from mutable to frozen dataclasses
+and vice versa, derived from EntityDescription and subclasses thereof.
 """
 
 from __future__ import annotations
@@ -53,13 +53,14 @@ class FrozenOrThawed(type):
     """Metaclass which which makes classes which behave like a dataclass.
 
     This allows child classes to be either mutable or frozen dataclasses.
+    The frozen_or_thawed parameter controls whether the dataclass is frozen (True) or mutable (False).
     """
 
-    def _make_dataclass(cls, name: str, bases: tuple[type, ...], kw_only: bool) -> None:
+    def _make_dataclass(cls, name: str, bases: tuple[type, ...], kw_only: bool, frozen: bool) -> None:
         class_fields = _class_fields(cls, kw_only)
         dataclass_bases = [getattr(base, "_dataclass", base) for base in bases]
         cls._dataclass = dataclasses.make_dataclass(
-            name, class_fields, bases=tuple(dataclass_bases), frozen=True
+            name, class_fields, bases=tuple(dataclass_bases), frozen=frozen
         )
 
     def __new__(
@@ -67,10 +68,15 @@ class FrozenOrThawed(type):
         name: str,
         bases: tuple[type, ...],
         namespace: dict[Any, Any],
-        frozen_or_thawed: bool = False,
+        frozen_or_thawed: bool | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Pop frozen_or_thawed and store it in the namespace."""
+        """Pop frozen_or_thawed and store it in the namespace.
+
+        Args:
+            frozen_or_thawed: If True, creates a frozen dataclass. If False, creates a mutable dataclass.
+                              If None, assumes the class will be a real dataclass decorated with @dataclass.
+        """
         namespace["_FrozenOrThawed__frozen_or_thawed"] = frozen_or_thawed
         return super().__new__(mcs, name, bases, namespace)
 
@@ -83,10 +89,12 @@ class FrozenOrThawed(type):
     ) -> None:
         """Optionally create a dataclass and store it in cls._dataclass.
 
-        A dataclass will be created if frozen_or_thawed is set, if not we assume the
+        A dataclass will be created if frozen_or_thawed is set (True or False), if not we assume the
         class will be a real dataclass, i.e. it's decorated with @dataclass.
         """
-        if not namespace["_FrozenOrThawed__frozen_or_thawed"]:
+        frozen_or_thawed = namespace["_FrozenOrThawed__frozen_or_thawed"]
+
+        if frozen_or_thawed is None:
             # This class is a real dataclass, optionally inject the parent's annotations
             if all(dataclasses.is_dataclass(base) for base in bases):
                 # All direct parents are dataclasses, rely on dataclass inheritance
@@ -100,11 +108,14 @@ class FrozenOrThawed(type):
             cls.__annotations__ = annotations
             return
 
+        # Create a dataclass (frozen or mutable based on frozen_or_thawed)
+        frozen = bool(frozen_or_thawed)
+
         # First try without setting the kw_only flag, and if that fails, try setting it
         try:
-            cls._make_dataclass(name, bases, False)
+            cls._make_dataclass(name, bases, False, frozen)
         except TypeError:
-            cls._make_dataclass(name, bases, True)
+            cls._make_dataclass(name, bases, True, frozen)
 
         def __new__(*args: Any, **kwargs: Any) -> object:
             """Create a new instance.
