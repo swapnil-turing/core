@@ -13,6 +13,7 @@ from homeassistant.exceptions import (
     ConditionErrorIndex,
     ConditionErrorMessage,
     HomeAssistantError,
+    ServiceNotSupported,
     TemplateError,
 )
 
@@ -267,3 +268,35 @@ async def test_home_assistant_error_subclass(hass: HomeAssistant) -> None:
                 translation_placeholders={"bla": "Bla"},
             )
         assert str(exc.value) == "Bla from cache"
+
+
+async def test_service_not_supported_translation_placeholder_substitution(
+    hass: HomeAssistant,
+) -> None:
+    """Ensure ServiceNotSupported uses placeholders correctly in translated message."""
+    translation_key = (
+        "component.homeassistant.exceptions.service_not_supported.message"
+    )
+    with patch(
+        "homeassistant.helpers.translation.async_get_cached_translations",
+        return_value={
+            translation_key: "Entity {entity_id} does not support action {domain}.{service}.",
+        },
+    ):
+        with pytest.raises(ServiceNotSupported) as exc:
+            raise ServiceNotSupported("light", "turn_on", "light.kitchen")
+
+        # Translation metadata is set correctly
+        assert exc.value.translation_domain == "homeassistant"
+        assert exc.value.translation_key == "service_not_supported"
+        assert exc.value.translation_placeholders == {
+            "domain": "light",
+            "service": "turn_on",
+            "entity_id": "light.kitchen",
+        }
+
+        # The trailing period is stripped and placeholders are substituted
+        assert str(exc.value) == (
+            "Entity light.kitchen does not support action light.turn_on"
+        )
+
