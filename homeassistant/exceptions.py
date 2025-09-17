@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from .core import Context
 
 
-_function_cache: dict[str, Callable[[str, str, dict[str, str] | None], str]] = {}
+_function_cache: dict[str, Callable[..., str]] = {}
 
 
 def import_async_get_exception_message() -> Callable[
@@ -28,6 +28,23 @@ def import_async_get_exception_message() -> Callable[
     )
 
     return async_get_exception_message_import
+
+
+
+def import_async_get_exception_message_for_language() -> Callable[
+    [str, str, str, dict[str, str] | None], str
+]:
+    """Return a method that fetches a translated exception message for a language.
+
+    Defaults to English when the requested language is missing; requires
+    translations to already be cached for the selected language.
+    """
+
+    from .helpers.translation import (  # noqa: PLC0415
+        async_get_exception_message_for_language as async_get_exception_message_for_language_import,
+    )
+
+    return async_get_exception_message_for_language_import
 
 
 class HomeAssistantError(Exception):
@@ -57,8 +74,8 @@ class HomeAssistantError(Exception):
         """Return exception message.
 
         If no message was passed to `__init__`, the exception message is generated from
-        the translation_key. The message will be in English, regardless of the configured
-        language.
+        the translation_key. The message will be localized to the configured language
+        when available and fall back to English otherwise.
         """
 
         if self._message:
@@ -67,6 +84,46 @@ class HomeAssistantError(Exception):
         if not self.generate_message:
             self._message = super().__str__()
             return self._message
+
+        if TYPE_CHECKING:
+            assert self.translation_key is not None
+            assert self.translation_domain is not None
+
+        if "async_get_exception_message" not in _function_cache:
+            _function_cache["async_get_exception_message"] = (
+                import_async_get_exception_message()
+            )
+
+        self._message = _function_cache["async_get_exception_message"](
+            self.translation_domain, self.translation_key, self.translation_placeholders
+        )
+        return self._message
+
+    def localized(self, language: str) -> str:
+        """Return the exception message localized for a specific language.
+
+        This does not change the configured Home Assistant language; it is useful
+        for APIs or logs that need a specific locale. Falls back to English if the
+        message is not available in the requested language.
+        """
+        # If a static message was provided (no auto-generation), return it as-is.
+        if self._message and not self.generate_message:
+            return self._message
+
+        if not self.translation_key or not self.translation_domain:
+            return str(self)
+
+        if "async_get_exception_message_for_language" not in _function_cache:
+            _function_cache["async_get_exception_message_for_language"] = (
+                import_async_get_exception_message_for_language()
+            )
+
+        return _function_cache["async_get_exception_message_for_language"](
+            self.translation_domain,
+            self.translation_key,
+            language,
+            self.translation_placeholders,
+        )
 
         if TYPE_CHECKING:
             assert self.translation_key is not None
@@ -310,6 +367,7 @@ class MaxLengthExceeded(HomeAssistantError):
         self.property_name = property_name
         self.max_length = max_length
         self.generate_message = True
+
 
 
 class DependencyError(HomeAssistantError):

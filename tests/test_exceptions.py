@@ -267,3 +267,29 @@ async def test_home_assistant_error_subclass(hass: HomeAssistant) -> None:
                 translation_placeholders={"bla": "Bla"},
             )
         assert str(exc.value) == "Bla from cache"
+
+
+
+async def test_home_assistant_error_localized(hass: HomeAssistant) -> None:
+    """Test localized() returns messages in a specific language with English fallback."""
+
+    def _fake_get_cached_translations(_hass, language: str, _category: str) -> dict[str, str]:
+        mapping = {
+            "es": {"component.test.exceptions.bla.message": "{bla} desde caché"},
+            "en": {"component.test.exceptions.bla.message": "{bla} from cache"},
+        }
+        return mapping.get(language, {})
+
+    with patch(
+        "homeassistant.helpers.translation.async_get_cached_translations",
+        side_effect=_fake_get_cached_translations,
+    ):
+        err = HomeAssistantError(
+            translation_domain="test",
+            translation_key="bla",
+            translation_placeholders={"bla": "Bla"},
+        )
+        # Specific language
+        assert err.localized("es") == "Bla desde caché"
+        # Unknown language -> English fallback
+        assert err.localized("fr") == "Bla from cache"

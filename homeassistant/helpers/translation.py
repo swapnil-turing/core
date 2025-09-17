@@ -438,26 +438,74 @@ def async_get_exception_message(
 ) -> str:
     """Return a translated exception message.
 
-    Defaults to English, requires translations to already be cached.
+    Uses the configured language when available and falls back to English.
+    Requires translations to already be cached for the selected language.
     """
-    language = "en"
     hass = async_get_hass()
+    language = hass.config.language
     localize_key = (
         f"component.{translation_domain}.exceptions.{translation_key}.message"
     )
+
+    # Try configured language first
     translations = async_get_cached_translations(hass, language, "exceptions")
-    if localize_key in translations:
-        if message := translations[localize_key]:
-            message = message.rstrip(".")
+    message: str | None = translations.get(localize_key)
+
+    # Fallback to English if missing in current language cache
+    if message is None:
+        translations_en = async_get_cached_translations(hass, LOCALE_EN, "exceptions")
+        message = translations_en.get(localize_key)
+
+    if message is not None:
+        message = message.rstrip(".")
         if not translation_placeholders:
             return message
         with suppress(KeyError):
             message = message.format(**translation_placeholders)
         return message
 
-    # We return the translation key when was not found in the cache
+    # We return the translation key when it was not found in the cache
     return translation_key
 
+
+
+
+@callback
+def async_get_exception_message_for_language(
+    translation_domain: str,
+    translation_key: str,
+    language: str,
+    translation_placeholders: dict[str, str] | None = None,
+) -> str:
+    """Return a translated exception message for a specific language.
+
+    This allows callers (e.g., server logs, APIs) to render an exception message
+    in a target language without changing hass.config.language. It falls back to
+    English if the key is not available in the requested language. Translations
+    need to be cached for the chosen language.
+    """
+    hass = async_get_hass()
+    localize_key = f"component.{translation_domain}.exceptions.{translation_key}.message"
+
+    # Try requested language first
+    translations = async_get_cached_translations(hass, language, "exceptions")
+    message: str | None = translations.get(localize_key)
+
+    # Fallback to English if missing
+    if message is None:
+        translations_en = async_get_cached_translations(hass, LOCALE_EN, "exceptions")
+        message = translations_en.get(localize_key)
+
+    if message is not None:
+        message = message.rstrip(".")
+        if not translation_placeholders:
+            return message
+        with suppress(KeyError):
+            message = message.format(**translation_placeholders)
+        return message
+
+    # Return translation key when not found
+    return translation_key
 
 @callback
 def async_translate_state(
