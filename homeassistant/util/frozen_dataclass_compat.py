@@ -55,11 +55,32 @@ class FrozenOrThawed(type):
     This allows child classes to be either mutable or frozen dataclasses.
     """
 
-    def _make_dataclass(cls, name: str, bases: tuple[type, ...], kw_only: bool) -> None:
+    def _make_dataclass(
+        cls,
+        name: str,
+        bases: tuple[type, ...],
+        kw_only: bool,
+        dataclass_kwargs: dict[str, Any],
+    ) -> None:
+        """Create the backing dataclass with extra dataclass kwargs.
+
+        Pass through selected dataclass options like eq, order, slots, init, repr,
+        unsafe_hash and match_args. We do not allow overriding 'frozen' here since
+        that is controlled by the metaclass logic.
+        """
         class_fields = _class_fields(cls, kw_only)
         dataclass_bases = [getattr(base, "_dataclass", base) for base in bases]
+
+        # Only forward allowed kwargs and avoid 'frozen' / 'kw_only' here
+        allowed = {"init", "repr", "eq", "order", "unsafe_hash", "match_args", "slots"}
+        forwarded = {k: v for k, v in dataclass_kwargs.items() if k in allowed}
+
         cls._dataclass = dataclasses.make_dataclass(
-            name, class_fields, bases=tuple(dataclass_bases), frozen=True
+            name,
+            class_fields,
+            bases=tuple(dataclass_bases),
+            frozen=True,
+            **forwarded,
         )
 
     def __new__(
@@ -70,8 +91,17 @@ class FrozenOrThawed(type):
         frozen_or_thawed: bool = False,
         **kwargs: Any,
     ) -> Any:
-        """Pop frozen_or_thawed and store it in the namespace."""
+        """Pop frozen_or_thawed and store it in the namespace.
+
+        Also capture supported dataclass keyword arguments to forward to
+        dataclasses.make_dataclass (e.g., eq, order, slots, init, repr,
+        unsafe_hash, match_args).
+        """
         namespace["_FrozenOrThawed__frozen_or_thawed"] = frozen_or_thawed
+        allowed = {"init", "repr", "eq", "order", "unsafe_hash", "match_args", "slots"}
+        namespace["_FrozenOrThawed__dataclass_kwargs"] = {
+            k: v for k, v in kwargs.items() if k in allowed
+        }
         return super().__new__(mcs, name, bases, namespace)
 
     def __init__(
@@ -102,9 +132,13 @@ class FrozenOrThawed(type):
 
         # First try without setting the kw_only flag, and if that fails, try setting it
         try:
-            cls._make_dataclass(name, bases, False)
+            cls._make_dataclass(
+                name, bases, False, namespace.get("_FrozenOrThawed__dataclass_kwargs", {})
+            )
         except TypeError:
-            cls._make_dataclass(name, bases, True)
+            cls._make_dataclass(
+                name, bases, True, namespace.get("_FrozenOrThawed__dataclass_kwargs", {})
+            )
 
         def __new__(*args: Any, **kwargs: Any) -> object:
             """Create a new instance.
