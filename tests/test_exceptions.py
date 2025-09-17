@@ -13,6 +13,7 @@ from homeassistant.exceptions import (
     ConditionErrorIndex,
     ConditionErrorMessage,
     HomeAssistantError,
+    ServiceNotSupported,
     TemplateError,
 )
 
@@ -267,3 +268,147 @@ async def test_home_assistant_error_subclass(hass: HomeAssistant) -> None:
                 translation_placeholders={"bla": "Bla"},
             )
         assert str(exc.value) == "Bla from cache"
+
+
+async def test_service_not_supported_translation_placeholders(hass: HomeAssistant) -> None:
+    """Test ServiceNotSupported exception with proper translation placeholder substitution."""
+
+    with patch(
+        "homeassistant.helpers.translation.async_get_cached_translations",
+        return_value={
+            "component.homeassistant.exceptions.service_not_supported.message":
+            "Entity {entity_id} does not support action {domain}.{service}."
+        },
+    ):
+        # Test basic placeholder substitution
+        with pytest.raises(ServiceNotSupported) as exc:
+            raise ServiceNotSupported("light", "turn_on", "light.living_room")
+
+        expected_message = "Entity light.living_room does not support action light.turn_on."
+        assert str(exc.value) == expected_message
+
+        # Test that placeholders are correctly stored
+        assert exc.value.domain == "light"
+        assert exc.value.service == "turn_on"
+        assert exc.value.translation_placeholders == {
+            "domain": "light",
+            "service": "turn_on",
+            "entity_id": "light.living_room"
+        }
+
+        # Test with different values
+        with pytest.raises(ServiceNotSupported) as exc2:
+            raise ServiceNotSupported("climate", "set_temperature", "climate.thermostat")
+
+        expected_message2 = "Entity climate.thermostat does not support action climate.set_temperature."
+        assert str(exc2.value) == expected_message2
+        assert exc2.value.translation_placeholders == {
+            "domain": "climate",
+            "service": "set_temperature",
+            "entity_id": "climate.thermostat"
+        }
+
+
+async def test_service_not_supported_edge_cases(hass: HomeAssistant) -> None:
+    """Test ServiceNotSupported exception with edge cases and special characters."""
+
+    with patch(
+        "homeassistant.helpers.translation.async_get_cached_translations",
+        return_value={
+            "component.homeassistant.exceptions.service_not_supported.message":
+            "Entity {entity_id} does not support action {domain}.{service}."
+        },
+    ):
+        # Test with entity IDs containing special characters
+        with pytest.raises(ServiceNotSupported) as exc:
+            raise ServiceNotSupported("sensor", "turn_on", "sensor.living_room_temperature")
+
+        expected_message = "Entity sensor.living_room_temperature does not support action sensor.turn_on."
+        assert str(exc.value) == expected_message
+        assert exc.value.translation_placeholders == {
+            "domain": "sensor",
+            "service": "turn_on",
+            "entity_id": "sensor.living_room_temperature"
+        }
+
+        # Test with complex service names
+        with pytest.raises(ServiceNotSupported) as exc:
+            raise ServiceNotSupported("media_player", "play_media", "media_player.living_room")
+
+        expected_message = "Entity media_player.living_room does not support action media_player.play_media."
+        assert str(exc.value) == expected_message
+        assert exc.value.translation_placeholders == {
+            "domain": "media_player",
+            "service": "play_media",
+            "entity_id": "media_player.living_room"
+        }
+
+        # Test with numeric characters in entity ID
+        with pytest.raises(ServiceNotSupported) as exc:
+            raise ServiceNotSupported("light", "turn_on", "light.bulb_123_test")
+
+        expected_message = "Entity light.bulb_123_test does not support action light.turn_on."
+        assert str(exc.value) == expected_message
+        assert exc.value.translation_placeholders == {
+            "domain": "light",
+            "service": "turn_on",
+            "entity_id": "light.bulb_123_test"
+        }
+
+
+async def test_service_not_supported_caching_behavior(hass: HomeAssistant) -> None:
+    """Test ServiceNotSupported exception message caching behavior."""
+
+    with patch(
+        "homeassistant.helpers.translation.async_get_cached_translations",
+        return_value={
+            "component.homeassistant.exceptions.service_not_supported.message":
+            "Entity {entity_id} does not support action {domain}.{service}."
+        },
+    ):
+        # Create exception and get message (should cache it)
+        exc = ServiceNotSupported("switch", "turn_off", "switch.kitchen")
+        first_message = str(exc)
+        expected_message = "Entity switch.kitchen does not support action switch.turn_off."
+        assert first_message == expected_message
+
+        # Get message again (should use cached version)
+        second_message = str(exc)
+        assert second_message == expected_message
+        assert first_message == second_message
+
+        # Verify placeholders are still accessible
+        assert exc.translation_placeholders == {
+            "domain": "switch",
+            "service": "turn_off",
+            "entity_id": "switch.kitchen"
+        }
+
+
+async def test_service_not_supported_inheritance_properties(hass: HomeAssistant) -> None:
+    """Test ServiceNotSupported exception inheritance and property access."""
+
+    with patch(
+        "homeassistant.helpers.translation.async_get_cached_translations",
+        return_value={
+            "component.homeassistant.exceptions.service_not_supported.message":
+            "Entity {entity_id} does not support action {domain}.{service}."
+        },
+    ):
+        # Test that ServiceNotSupported is properly inherited from ServiceValidationError
+        exc = ServiceNotSupported("cover", "open_cover", "cover.bedroom")
+        assert isinstance(exc, ServiceValidationError)
+        assert isinstance(exc, HomeAssistantError)
+
+        # Test that generate_message is properly set
+        assert exc.generate_message is True
+
+        # Test that translation properties are correctly set
+        assert exc.translation_domain == "homeassistant"
+        assert exc.translation_key == "service_not_supported"
+
+        # Test direct property access
+        assert hasattr(exc, 'domain')
+        assert hasattr(exc, 'service')
+        assert exc.domain == "cover"
+        assert exc.service == "open_cover"
