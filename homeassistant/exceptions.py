@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from contextlib import suppress
 
 from .util.event_type import EventType
 
@@ -13,6 +14,49 @@ if TYPE_CHECKING:
 
 
 _function_cache: dict[str, Callable[[str, str, dict[str, str] | None], str]] = {}
+
+# Cache for high-frequency exception translations
+# Key: (translation_domain, translation_key, frozenset(translation_placeholders.items()))
+_exception_translation_cache: dict[tuple[str, str, frozenset[tuple[str, str]]], str] = {}
+_MAX_CACHE_SIZE = 1000  # Limit cache size to prevent memory bloat
+
+
+def _get_cached_exception_message(
+    translation_domain: str,
+    translation_key: str,
+    translation_placeholders: dict[str, str] | None = None,
+) -> str | None:
+    """Get cached exception message if available.
+
+    Returns None if not cached or if cache is full.
+    """
+    if len(_exception_translation_cache) >= _MAX_CACHE_SIZE:
+        return None
+
+    cache_key = (
+        translation_domain,
+        translation_key,
+        frozenset(translation_placeholders.items()) if translation_placeholders else frozenset(),
+    )
+    return _exception_translation_cache.get(cache_key)
+
+
+def _cache_exception_message(
+    translation_domain: str,
+    translation_key: str,
+    translation_placeholders: dict[str, str] | None,
+    message: str,
+) -> None:
+    """Cache exception message for future use."""
+    if len(_exception_translation_cache) >= _MAX_CACHE_SIZE:
+        return
+
+    cache_key = (
+        translation_domain,
+        translation_key,
+        frozenset(translation_placeholders.items()) if translation_placeholders else frozenset(),
+    )
+    _exception_translation_cache[cache_key] = message
 
 
 def import_async_get_exception_message() -> Callable[
@@ -72,6 +116,13 @@ class HomeAssistantError(Exception):
             assert self.translation_key is not None
             assert self.translation_domain is not None
 
+        # Check cache first for high-frequency exceptions
+        if cached_message := _get_cached_exception_message(
+            self.translation_domain, self.translation_key, self.translation_placeholders
+        ):
+            self._message = cached_message
+            return self._message
+
         if "async_get_exception_message" not in _function_cache:
             _function_cache["async_get_exception_message"] = (
                 import_async_get_exception_message()
@@ -80,6 +131,12 @@ class HomeAssistantError(Exception):
         self._message = _function_cache["async_get_exception_message"](
             self.translation_domain, self.translation_key, self.translation_placeholders
         )
+
+        # Cache the result for future use
+        _cache_exception_message(
+            self.translation_domain, self.translation_key, self.translation_placeholders, self._message
+        )
+
         return self._message
 
 
@@ -320,4 +377,9 @@ class DependencyError(HomeAssistantError):
         super().__init__(
             f"Could not setup dependencies: {', '.join(failed_dependencies)}",
         )
-        self.failed_dependencies = failed_dependencies
+def clear_exception_translation_cache() -> None:
+    """Clear the exception translation cache.
+
+    This should be called when translations are reloaded or language changes.
+    """
+    _exception_translation_cache.clear()

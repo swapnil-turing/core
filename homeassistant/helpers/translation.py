@@ -445,7 +445,9 @@ def async_get_exception_message(
     localize_key = (
         f"component.{translation_domain}.exceptions.{translation_key}.message"
     )
-    translations = async_get_cached_translations(hass, language, "exceptions")
+
+    # Get cached translations - this is now optimized to return single component
+    translations = async_get_cached_translations(hass, language, "exceptions", translation_domain)
     if localize_key in translations:
         if message := translations[localize_key]:
             message = message.rstrip(".")
