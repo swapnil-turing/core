@@ -7,7 +7,6 @@ derived from EntityDescription and sub classes thereof.
 from __future__ import annotations
 
 import dataclasses
-import sys
 from typing import TYPE_CHECKING, Any, cast, dataclass_transform
 
 if TYPE_CHECKING:
@@ -23,23 +22,47 @@ def _class_fields(cls: type, kw_only: bool) -> list[tuple[str, Any, Any]]:
 
     cls_fields: list[dataclasses.Field[Any]] = []
 
-    _dataclasses = sys.modules[dataclasses.__name__]
+    # Get the current kw_only setting by checking for KW_ONLY marker
+    current_kw_only = kw_only
+
     for name, _type in cls_annotations.items():
-        # See if this is a marker to change the value of kw_only.
-        if dataclasses._is_kw_only(type, _dataclasses) or (  # type: ignore[attr-defined]  # noqa: SLF001
-            isinstance(_type, str)
-            and dataclasses._is_type(  # type: ignore[attr-defined]  # noqa: SLF001
-                _type,
-                cls,
-                _dataclasses,
-                dataclasses.KW_ONLY,
-                dataclasses._is_kw_only,  # type: ignore[attr-defined]  # noqa: SLF001
-            )
-        ):
-            kw_only = True
+        # Check if this is a KW_ONLY marker - we need to check both the annotation
+        # and whether it's actually defined as KW_ONLY in the class
+        if (_type is dataclasses.KW_ONLY or
+            (hasattr(cls, name) and getattr(cls, name) is dataclasses.KW_ONLY)):
+            current_kw_only = True
+            continue
+
+        # Get the default value from the class if it exists
+        default_value = getattr(cls, name, dataclasses.MISSING)
+
+        # Create the field using dataclasses.field() which is the public API
+        if default_value is dataclasses.MISSING:
+            # No default value, create field without default
+            field = dataclasses.field()
         else:
-            # Otherwise it's a field of some type.
-            cls_fields.append(dataclasses._get_field(cls, name, _type, kw_only))  # type: ignore[attr-defined]  # noqa: SLF001
+            # Has default value, create field with default
+            field = dataclasses.field(default=default_value)
+
+        # Set field attributes that dataclasses.make_dataclass expects
+        field.name = name
+        field.type = _type
+
+        # These are internal attributes that we need to set for compatibility
+        # We'll use a more defensive approach by trying to access them first
+        try:
+            # Try to set the internal field type attribute if it exists
+            if hasattr(field, '_field_type'):
+                field._field_type = getattr(dataclasses, '_FIELD', None)  # type: ignore[attr-defined]
+            # Try to set the kw_only attribute if it exists
+            if hasattr(field, '_kw_only'):
+                field._kw_only = current_kw_only  # type: ignore[attr-defined]
+        except AttributeError:
+            # If these attributes don't exist, that's okay - we'll let dataclasses
+            # handle the field creation internally
+            pass
+
+        cls_fields.append(field)
 
     return [(field.name, field.type, field) for field in cls_fields]
 
@@ -68,7 +91,7 @@ class FrozenOrThawed(type):
         bases: tuple[type, ...],
         namespace: dict[Any, Any],
         frozen_or_thawed: bool = False,
-        **kwargs: Any,
+        **_kwargs: Any,  # Accept additional kwargs but don't use them
     ) -> Any:
         """Pop frozen_or_thawed and store it in the namespace."""
         namespace["_FrozenOrThawed__frozen_or_thawed"] = frozen_or_thawed
@@ -79,7 +102,7 @@ class FrozenOrThawed(type):
         name: str,
         bases: tuple[type, ...],
         namespace: dict[Any, Any],
-        **kwargs: Any,
+        **_kwargs: Any,  # Accept additional kwargs but don't use them
     ) -> None:
         """Optionally create a dataclass and store it in cls._dataclass.
 
