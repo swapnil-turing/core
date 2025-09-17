@@ -5,14 +5,18 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+import weakref
 
+from .core import callback
 from .util.event_type import EventType
 
 if TYPE_CHECKING:
-    from .core import Context
+    from .core import Context, HomeAssistant
 
 
 _function_cache: dict[str, Callable[[str, str, dict[str, str] | None], str]] = {}
+# Cache for resolved exception messages to avoid redundant translation lookups
+_message_cache: dict[str, str] = {}
 
 
 def import_async_get_exception_message() -> Callable[
@@ -53,6 +57,61 @@ class HomeAssistantError(Exception):
         self.translation_key = translation_key
         self.translation_placeholders = translation_placeholders
 
+    @staticmethod
+    def _create_cache_key(
+        domain: str, key: str, placeholders: dict[str, str] | None
+    ) -> str:
+        """Create a cache key for a translation message.
+
+        Uses a more efficient approach for placeholder serialization.
+        """
+        if not placeholders:
+            return f"{domain}:{key}"
+
+        # Use a more efficient string building approach
+        placeholder_parts = []
+        for k, v in sorted(placeholders.items()):
+            placeholder_parts.append(f"{k}={v}")
+        return f"{domain}:{key}:{':'.join(placeholder_parts)}"
+
+
+@callback
+def async_clear_exception_message_cache() -> None:
+    """Clear the exception message cache.
+
+    This is useful when switching languages or when memory management is needed.
+    """
+    _message_cache.clear()
+    # Keep the function cache as it doesn't depend on language
+
+
+@callback
+def async_preload_exception_messages(
+    hass: HomeAssistant, domain: str, exception_keys: list[str]
+) -> None:
+    """Preload exception messages into cache for better performance.
+
+    This is useful for commonly used exceptions that are raised frequently.
+    """
+    # Get or create the translation function with thread-safe caching
+    get_message_func = _function_cache.get("async_get_exception_message")
+    if get_message_func is None:
+        get_message_func = import_async_get_exception_message()
+        _function_cache["async_get_exception_message"] = get_message_func
+
+    # Preload each exception message
+    for key in exception_keys:
+        cache_key = HomeAssistantError._create_cache_key(domain, key, None)
+        # Only cache if not already present to avoid redundant lookups
+        if cache_key not in _message_cache:
+            try:
+                # Pre-resolve the message and cache it
+                message = get_message_func(domain, key, None)
+                _message_cache[cache_key] = message
+            except Exception:
+                # Skip if translation fails - will be handled when exception is actually raised
+                continue
+
     def __str__(self) -> str:
         """Return exception message.
 
@@ -60,10 +119,11 @@ class HomeAssistantError(Exception):
         the translation_key. The message will be in English, regardless of the configured
         language.
         """
-
-        if self._message:
+        # Return cached message if available
+        if self._message is not None:
             return self._message
 
+        # If not generating message from translation, use default string representation
         if not self.generate_message:
             self._message = super().__str__()
             return self._message
@@ -72,14 +132,29 @@ class HomeAssistantError(Exception):
             assert self.translation_key is not None
             assert self.translation_domain is not None
 
-        if "async_get_exception_message" not in _function_cache:
-            _function_cache["async_get_exception_message"] = (
-                import_async_get_exception_message()
-            )
-
-        self._message = _function_cache["async_get_exception_message"](
+        # Create cache key based on translation domain, key, and placeholders
+        cache_key = self._create_cache_key(
             self.translation_domain, self.translation_key, self.translation_placeholders
         )
+
+        # Check if message is already cached
+        if cached_message := _message_cache.get(cache_key):
+            self._message = cached_message
+            return self._message
+
+        # Get or create the translation function with thread-safe caching
+        get_message_func = _function_cache.get("async_get_exception_message")
+        if get_message_func is None:
+            get_message_func = import_async_get_exception_message()
+            _function_cache["async_get_exception_message"] = get_message_func
+
+        # Resolve the translation message
+        self._message = get_message_func(
+            self.translation_domain, self.translation_key, self.translation_placeholders
+        )
+
+        # Cache the resolved message for future use
+        _message_cache[cache_key] = self._message
         return self._message
 
 

@@ -445,18 +445,58 @@ def async_get_exception_message(
     localize_key = (
         f"component.{translation_domain}.exceptions.{translation_key}.message"
     )
+
+    # Use optimized single-key lookup for better performance
+    message = _async_get_single_translation(hass, language, "exceptions", localize_key)
+    if message is not None:
+        if message := message.rstrip("."):
+            if not translation_placeholders:
+                return message
+            with suppress(KeyError):
+                message = message.format(**translation_placeholders)
+        return message or translation_key
+
+    # Fallback to full translation lookup for compatibility
     translations = async_get_cached_translations(hass, language, "exceptions")
     if localize_key in translations:
-        if message := translations[localize_key]:
-            message = message.rstrip(".")
-        if not translation_placeholders:
-            return message
-        with suppress(KeyError):
-            message = message.format(**translation_placeholders)
-        return message
+        message = translations[localize_key]
+        if message := message.rstrip("."):
+            if not translation_placeholders:
+                return message
+            with suppress(KeyError):
+                message = message.format(**translation_placeholders)
+        return message or translation_key
 
     # We return the translation key when was not found in the cache
     return translation_key
+
+
+@callback
+def _async_get_single_translation(
+    hass: HomeAssistant,
+    language: str,
+    category: str,
+    translation_key: str,
+) -> str | None:
+    """Get a single translation key efficiently from cache.
+
+    Returns None if the key is not found in cache.
+    """
+    cache = _async_get_translations_cache(hass)
+    category_cache = cache.cache_data.cache.get(language, {}).get(category, {})
+
+    # Extract component from translation key
+    # Format: component.{domain}.{category}.{...}
+    if not translation_key.startswith("component."):
+        return None
+
+    parts = translation_key.split(".")
+    if len(parts) < 3:
+        return None
+
+    component = parts[1]
+    component_cache = category_cache.get(component, {})
+    return component_cache.get(translation_key)
 
 
 @callback
