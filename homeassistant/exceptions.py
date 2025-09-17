@@ -142,8 +142,12 @@ class ConditionError(HomeAssistantError):
         raise NotImplementedError
 
     def __str__(self) -> str:
-        """Return string representation."""
-        return "\n".join(list(self.output(indent=0)))
+        """Return string representation.
+
+        Join the lazily generated output without materializing an intermediate list,
+        which reduces peak memory and recursion pressure for deeply nested cases.
+        """
+        return "\n".join(self.output(indent=0))
 
 
 @dataclass(slots=True)
