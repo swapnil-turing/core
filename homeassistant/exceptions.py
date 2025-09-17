@@ -42,8 +42,17 @@ class HomeAssistantError(Exception):
         translation_domain: str | None = None,
         translation_key: str | None = None,
         translation_placeholders: dict[str, str] | None = None,
+        user_context: Context | str | None = None,
     ) -> None:
-        """Initialize exception."""
+        """Initialize exception.
+
+        Args:
+            *args: Standard exception arguments
+            translation_domain: Domain for translation lookup
+            translation_key: Key for translation lookup
+            translation_placeholders: Placeholders for translation string formatting
+            user_context: User context (Context object or user_id string) for user-specific translations
+        """
         if not args and translation_key and translation_domain:
             self.generate_message = True
             args = (translation_key,)
@@ -53,12 +62,20 @@ class HomeAssistantError(Exception):
         self.translation_key = translation_key
         self.translation_placeholders = translation_placeholders
 
+        # Extract user_id from user_context
+        self.user_id: str | None = None
+        if user_context is not None:
+            if isinstance(user_context, str):
+                self.user_id = user_context
+            elif hasattr(user_context, 'user_id'):
+                self.user_id = user_context.user_id
+
     def __str__(self) -> str:
         """Return exception message.
 
         If no message was passed to `__init__`, the exception message is generated from
-        the translation_key. The message will be in English, regardless of the configured
-        language.
+        the translation_key. The message will be localized to the configured language
+        when available and fall back to English otherwise.
         """
 
         if self._message:
@@ -78,7 +95,7 @@ class HomeAssistantError(Exception):
             )
 
         self._message = _function_cache["async_get_exception_message"](
-            self.translation_domain, self.translation_key, self.translation_placeholders
+            self.translation_domain, self.translation_key, self.translation_placeholders, self.user_id
         )
         return self._message
 
@@ -257,12 +274,18 @@ class UnknownUser(Unauthorized):
 class ServiceNotFound(ServiceValidationError):
     """Raised when a service is not found."""
 
-    def __init__(self, domain: str, service: str) -> None:
+    def __init__(
+        self,
+        domain: str,
+        service: str,
+        user_context: Context | str | None = None,
+    ) -> None:
         """Initialize error."""
         super().__init__(
             translation_domain="homeassistant",
             translation_key="service_not_found",
             translation_placeholders={"domain": domain, "service": service},
+            user_context=user_context,
         )
         self.domain = domain
         self.service = service
@@ -272,7 +295,13 @@ class ServiceNotFound(ServiceValidationError):
 class ServiceNotSupported(ServiceValidationError):
     """Raised when an entity action is not supported."""
 
-    def __init__(self, domain: str, service: str, entity_id: str) -> None:
+    def __init__(
+        self,
+        domain: str,
+        service: str,
+        entity_id: str,
+        user_context: Context | str | None = None,
+    ) -> None:
         """Initialize ServiceNotSupported exception."""
         super().__init__(
             translation_domain="homeassistant",
@@ -282,6 +311,7 @@ class ServiceNotSupported(ServiceValidationError):
                 "service": service,
                 "entity_id": entity_id,
             },
+            user_context=user_context,
         )
         self.domain = domain
         self.service = service
@@ -292,7 +322,11 @@ class MaxLengthExceeded(HomeAssistantError):
     """Raised when a property value has exceeded the max character length."""
 
     def __init__(
-        self, value: EventType[Any] | str, property_name: str, max_length: int
+        self,
+        value: EventType[Any] | str,
+        property_name: str,
+        max_length: int,
+        user_context: Context | str | None = None,
     ) -> None:
         """Initialize error."""
         if TYPE_CHECKING:
@@ -305,6 +339,7 @@ class MaxLengthExceeded(HomeAssistantError):
                 "property_name": property_name,
                 "max_length": str(max_length),
             },
+            user_context=user_context,
         )
         self.value = value
         self.property_name = property_name

@@ -435,13 +435,25 @@ def async_get_exception_message(
     translation_domain: str,
     translation_key: str,
     translation_placeholders: dict[str, str] | None = None,
+    user_id: str | None = None,
 ) -> str:
     """Return a translated exception message.
 
     Defaults to English, requires translations to already be cached.
+    If user_id is provided, attempts to use the user's preferred language.
     """
     language = "en"
     hass = async_get_hass()
+
+    # Try to get user-specific language if user_id is provided
+    if user_id:
+        from .user_language import async_get_user_language  # noqa: PLC0415
+        user_language = async_get_user_language(hass, user_id)
+        language = user_language or hass.config.language
+    else:
+        # Fall back to system language
+        language = hass.config.language
+
     localize_key = (
         f"component.{translation_domain}.exceptions.{translation_key}.message"
     )
