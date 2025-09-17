@@ -321,3 +321,100 @@ class DependencyError(HomeAssistantError):
             f"Could not setup dependencies: {', '.join(failed_dependencies)}",
         )
         self.failed_dependencies = failed_dependencies
+
+
+
+class ErrorFactory:
+    """Factory helpers to build common Home Assistant exceptions.
+
+    This is a convenience layer to keep call sites concise and consistent,
+    while preserving translation-friendly constructors on the underlying
+    exception classes.
+    """
+
+    @staticmethod
+    def service_not_found(domain: str, service: str) -> ServiceNotFound:
+        """Build a ServiceNotFound error."""
+        return ServiceNotFound(domain, service)
+
+    @staticmethod
+    def service_not_supported(domain: str, service: str, entity_id: str) -> ServiceNotSupported:
+        """Build a ServiceNotSupported error."""
+        return ServiceNotSupported(domain, service, entity_id)
+
+    @staticmethod
+    def max_length_exceeded(
+        value: EventType[Any] | str, property_name: str, max_length: int
+    ) -> MaxLengthExceeded:
+        """Build a MaxLengthExceeded error."""
+        return MaxLengthExceeded(value, property_name, max_length)
+
+    @staticmethod
+    def dependency_error(failed_dependencies: list[str]) -> DependencyError:
+        """Build a DependencyError."""
+        return DependencyError(failed_dependencies)
+
+    @staticmethod
+    def template_error(exception: Exception | str) -> TemplateError:
+        """Build a TemplateError."""
+        return TemplateError(exception)
+
+    @staticmethod
+    def unauthorized(
+        *,
+        context: Context | None = None,
+        user_id: str | None = None,
+        entity_id: str | None = None,
+        config_entry_id: str | None = None,
+        perm_category: str | None = None,
+        permission: str | None = None,
+    ) -> Unauthorized:
+        """Build an Unauthorized error."""
+        return Unauthorized(
+            context=context,
+            user_id=user_id,
+            entity_id=entity_id,
+            config_entry_id=config_entry_id,
+            perm_category=perm_category,
+            permission=permission,
+        )
+
+    @staticmethod
+    def config_entry_not_ready(
+        message: str | None = None,
+        *,
+        translation_domain: str | None = None,
+        translation_key: str | None = None,
+        translation_placeholders: dict[str, str] | None = None,
+    ) -> ConfigEntryNotReady:
+        """Build a ConfigEntryNotReady error.
+
+        You can pass either a plain message or translation parameters.
+        """
+        if message is not None:
+            return ConfigEntryNotReady(message)
+        if translation_key and translation_domain:
+            return ConfigEntryNotReady(
+                translation_domain=translation_domain,
+                translation_key=translation_key,
+                translation_placeholders=translation_placeholders,
+            )
+        # Fallback to empty message if nothing specified
+        return ConfigEntryNotReady("")
+
+    @staticmethod
+    def platform_not_ready(message: str | None = None) -> PlatformNotReady:
+        """Build a PlatformNotReady error."""
+        return PlatformNotReady("") if message is None else PlatformNotReady(message)
+
+    @staticmethod
+    def config_entry_error(message: str) -> ConfigEntryError:
+        """Build a ConfigEntryError with a given message."""
+        return ConfigEntryError(message)
+
+    @staticmethod
+    def config_entry_auth_failed(message: str | None = None) -> ConfigEntryAuthFailed:
+        """Build a ConfigEntryAuthFailed error."""
+        return (
+            ConfigEntryAuthFailed("") if message is None else ConfigEntryAuthFailed(message)
+        )
