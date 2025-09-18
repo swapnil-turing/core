@@ -8,8 +8,12 @@ import logging
 import math
 from typing import Any
 
-import numpy as np
 import voluptuous as vol
+
+# Lazy import numpy to improve startup time
+# The numpy module will only be imported when actually needed
+from homeassistant.helpers.lazy_import import lazy_import
+np = lazy_import("numpy")
 
 from homeassistant.components.binary_sensor import (
     DEVICE_CLASSES_SCHEMA,

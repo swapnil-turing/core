@@ -814,6 +814,18 @@ async def _async_resolve_domains_and_preload(
         eager_start=True,
     )
 
+    # Preload requirements for integrations that will be set up
+    # This installs requirements concurrently during bootstrap, significantly
+    # improving startup time when many integrations with heavy dependencies are enabled
+    integrations_to_preload = [
+        itg for itg in all_integrations.values() if isinstance(itg, Integration)
+    ]
+    hass.async_create_background_task(
+        requirements.async_preload_integration_requirements(hass, integrations_to_preload),
+        "preload integration requirements",
+        eager_start=True,
+    )
+
     # Start loading translations for all integrations we are going to set up
     # in the background so they are ready when we need them. This avoids a
     # lot of waiting for the translation load lock and a thundering herd of

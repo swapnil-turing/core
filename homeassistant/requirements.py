@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable
+import concurrent.futures
 import contextlib
 import logging
 import os
@@ -72,6 +73,16 @@ async def async_load_installed_versions(
     await _async_get_manager(hass).async_load_installed_versions(requirements)
 
 
+async def async_preload_integration_requirements(
+    hass: HomeAssistant, integrations: list[Integration]
+) -> None:
+    """Preload requirements for multiple integrations concurrently.
+
+    This is used during bootstrap to improve startup performance.
+    """
+    await _async_get_manager(hass).async_preload_requirements(integrations)
+
+
 @callback
 @singleton.singleton(DATA_REQUIREMENTS_MANAGER)
 def _async_get_manager(hass: HomeAssistant) -> RequirementsManager:
@@ -119,6 +130,55 @@ def _install_requirements_if_missing(
     return installed, failures
 
 
+def _install_multiple_requirements_concurrently(
+    requirements: list[str], kwargs: dict[str, Any], max_workers: int = 4
+) -> tuple[set[str], set[str]]:
+    """Install multiple requirements concurrently using thread pool.
+
+    This function uses a ThreadPoolExecutor to install multiple requirements
+    in parallel, significantly speeding up startup when many integrations
+    have heavy dependencies.
+    """
+    import concurrent.futures
+
+    installed: set[str] = set()
+    failures: set[str] = set()
+
+    # First, quickly check which requirements are already installed
+    # This is fast and can be done sequentially
+    missing_requirements = []
+    for req in requirements:
+        if req not in installed and not pkg_util.is_installed(req):
+            missing_requirements.append(req)
+        else:
+            installed.add(req)
+
+    if not missing_requirements:
+        return installed, failures
+
+    # Install missing requirements concurrently
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        # Submit all installation tasks
+        future_to_req = {
+            executor.submit(_install_with_retry, req, kwargs): req
+            for req in missing_requirements
+        }
+
+        # Collect results as they complete
+        for future in concurrent.futures.as_completed(future_to_req):
+            req = future_to_req[future]
+            try:
+                success = future.result()
+                if success:
+                    installed.add(req)
+                else:
+                    failures.add(req)
+            except Exception:
+                failures.add(req)
+
+    return installed, failures
+
+
 class RequirementsManager:
     """Manage requirements."""
 
@@ -131,6 +191,12 @@ class RequirementsManager:
         ] = {}
         self.install_failure_history: set[str] = set()
         self.is_installed_cache: set[str] = set()
+        # Cache for requirement installation tasks to prevent duplicate installs
+        self._install_tasks: dict[str, asyncio.Task[bool]] = {}
+        # Track which requirements are currently being installed
+        self._installing: set[str] = set()
+        # Cache for requirement metadata to avoid repeated parsing
+        self._requirement_metadata_cache: dict[str, dict[str, Any]] = {}
 
     async def async_get_integration_with_requirements(
         self, domain: str, done: set[str] | None = None
@@ -251,7 +317,7 @@ class RequirementsManager:
             skipped_requirements = {
                 req
                 for req in requirements
-                if Requirement(req).name in self.hass.config.skip_pip_packages
+                if (self._get_requirement_metadata(req).get("name") in self.hass.config.skip_pip_packages)
             }
 
             for req in skipped_requirements:
@@ -263,14 +329,39 @@ class RequirementsManager:
             return
         self._raise_for_failed_requirements(name, missing)
 
+        # Use concurrent installation for better performance
         async with self.pip_lock:
             # Recalculate missing again now that we have the lock
             if missing := self._find_missing_requirements(requirements):
-                await self._async_process_requirements(name, missing)
+                await self._async_process_requirements_concurrent(name, missing)
 
     def _find_missing_requirements(self, requirements: list[str]) -> list[str]:
         """Find requirements that are missing in the cache."""
-        return [req for req in requirements if req not in self.is_installed_cache]
+        # Use a more efficient check by batching cache lookups
+        missing = []
+        for req in requirements:
+            if req not in self.is_installed_cache and req not in self._installing:
+                missing.append(req)
+        return missing
+
+    def _get_requirement_metadata(self, requirement: str) -> dict[str, Any]:
+        """Get cached requirement metadata to avoid repeated parsing."""
+        if requirement in self._requirement_metadata_cache:
+            return self._requirement_metadata_cache[requirement]
+
+        try:
+            req = Requirement(requirement)
+            metadata = {
+                "name": req.name,
+                "specifier": str(req.specifier) if req.specifier else None,
+                "url": req.url,
+                "extras": req.extras,
+            }
+        except Exception:
+            metadata = {"name": requirement, "error": True}
+
+        self._requirement_metadata_cache[requirement] = metadata
+        return metadata
 
     def _raise_for_failed_requirements(
         self, integration: str, missing: list[str]
@@ -306,6 +397,25 @@ class RequirementsManager:
         if failures:
             raise RequirementsNotFound(name, list(failures))
 
+    async def _async_process_requirements_concurrent(
+        self,
+        name: str,
+        requirements: list[str],
+    ) -> None:
+        """Install requirements concurrently and save failures.
+
+        This method uses concurrent installation for better performance
+        when installing multiple requirements.
+        """
+        kwargs = pip_kwargs(self.hass.config.config_dir)
+        installed, failures = await self.hass.async_add_executor_job(
+            _install_multiple_requirements_concurrently, requirements, kwargs
+        )
+        self.is_installed_cache |= installed
+        self.install_failure_history |= failures
+        if failures:
+            raise RequirementsNotFound(name, list(failures))
+
     async def async_load_installed_versions(
         self,
         requirements: set[str],
@@ -314,6 +424,82 @@ class RequirementsManager:
         if not (requirements_to_check := requirements - self.is_installed_cache):
             return
 
-        self.is_installed_cache |= await self.hass.async_add_executor_job(
-            pkg_util.get_installed_versions, requirements_to_check
+        # Batch the check to avoid too many individual calls
+        batch_size = 50
+        all_results = set()
+
+        requirements_list = list(requirements_to_check)
+        for i in range(0, len(requirements_list), batch_size):
+            batch = requirements_list[i:i + batch_size]
+            batch_results = await self.hass.async_add_executor_job(
+                pkg_util.get_installed_versions, set(batch)
+            )
+            all_results.update(batch_results)
+
+        self.is_installed_cache |= all_results
+
+    async def async_preload_requirements(
+        self, integrations: list[Integration]
+    ) -> None:
+        """Preload requirements for multiple integrations concurrently.
+
+        This method is used during bootstrap to install requirements for
+        multiple integrations in parallel, significantly improving startup time
+        when many integrations are enabled.
+        """
+        all_requirements: list[str] = []
+        integration_requirements_map: dict[str, list[str]] = {}
+
+        # Collect all requirements from integrations
+        for integration in integrations:
+            if integration.requirements:
+                integration_requirements_map[integration.domain] = integration.requirements
+                all_requirements.extend(integration.requirements)
+
+        if not all_requirements:
+            return
+
+        # Check if we can skip pip installation entirely
+        if self.hass.config.skip_pip:
+            _LOGGER.debug("Skipping requirements preloading due to skip_pip config")
+            return
+
+        # Filter out requirements that are already being processed
+        requirements_to_process = [
+            req for req in all_requirements
+            if req not in self.is_installed_cache
+            and req not in self._installing
+        ]
+
+        if not requirements_to_process:
+            return
+
+        _LOGGER.info(
+            "Preloading requirements for %d integrations (%d unique requirements)",
+            len(integration_requirements_map),
+            len(set(requirements_to_process))
         )
+
+        try:
+            # Process requirements concurrently
+            async with self.pip_lock:
+                missing = [
+                    req for req in requirements_to_process
+                    if req not in self.is_installed_cache
+                ]
+                if missing:
+                    await self._async_process_requirements_concurrent(
+                        "bootstrap_preload", missing
+                    )
+
+            _LOGGER.info(
+                "Successfully preloaded requirements for %d integrations",
+                len(integration_requirements_map)
+            )
+
+        except Exception as err:
+            _LOGGER.warning(
+                "Failed to preload some requirements during bootstrap: %s", err
+            )
+            # Don't fail bootstrap if preloading fails - individual integrations
+            # will retry their requirements when they actually load

@@ -1,0 +1,15 @@
+{
+  "domain": "startup_opt_example",
+  "name": "Startup Optimization Example",
+  "codeowners": ["@homeassistant-core"],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://www.home-assistant.io/integrations/startup_opt_example",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "requirements": [
+    "numpy==2.3.2",
+    "pandas==2.3.0",
+    "scikit-learn==1.5.2"
+  ]
+}
