@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from functools import cache
+from functools import cache, lru_cache
 from importlib.metadata import PackageNotFoundError, version
 import logging
 import os
@@ -44,17 +44,18 @@ def get_installed_versions(specifiers: set[str]) -> set[str]:
     return {specifier for specifier in specifiers if is_installed(specifier)}
 
 
-def is_installed(requirement_str: str) -> bool:
-    """Check if a package is installed and will be loaded when we import it.
+# Session-level cache for is_installed checks. We invalidate it on successful installs.
+_IS_INSTALLED_CACHE_EPOCH = 0
+
+@lru_cache(maxsize=2048)
+def _is_installed_cached(requirement_str: str, epoch: int) -> bool:
+    """Internal cached check for whether a requirement is satisfied.
 
     expected input is a pip compatible package specifier (requirement string)
     e.g. "package==1.0.0" or "package>=1.0.0,<2.0.0"
 
     For backward compatibility, it also accepts a URL with a fragment
     e.g. "git+https://github.com/pypa/pip#pip>=1"
-
-    Returns True when the requirement is met.
-    Returns False when the package is not installed or doesn't meet req.
     """
     try:
         req = Requirement(requirement_str)
@@ -89,6 +90,12 @@ def is_installed(requirement_str: str) -> bool:
         return req.specifier.contains(installed_version, prereleases=True)
     except PackageNotFoundError:
         return False
+
+
+def is_installed(requirement_str: str) -> bool:
+    """Check if a package is installed and meets the requirement (session-cached)."""
+    # The epoch busts the cache when installs happen
+    return _is_installed_cached(requirement_str, _IS_INSTALLED_CACHE_EPOCH)
 
 
 _UV_ENV_PYTHON_VARS = (
@@ -163,6 +170,10 @@ def install_package(
             )
             return False
 
+    # Successful install: invalidate session cache for is_installed
+    global _IS_INSTALLED_CACHE_EPOCH
+    _IS_INSTALLED_CACHE_EPOCH += 1
+    _is_installed_cached.cache_clear()
     return True
 
 
