@@ -119,6 +119,31 @@ def _install_requirements_if_missing(
     return installed, failures
 
 
+
+
+class RequirementsInstaller:
+    """Execute installation of Python package requirements.
+
+    This class focuses purely on executing installs and returns results
+    to the caller, keeping policy/decision logic in the manager.
+    """
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def async_install(
+        self, requirements: list[str]
+    ) -> tuple[set[str], set[str]]:
+        """Install requirements if missing and return (installed, failures).
+
+        Installation runs in the executor to avoid blocking the event loop.
+        """
+        kwargs = pip_kwargs(self.hass.config.config_dir)
+        installed, failures = await self.hass.async_add_executor_job(
+            _install_requirements_if_missing, requirements, kwargs
+        )
+        return installed, failures
+
 class RequirementsManager:
     """Manage requirements."""
 
@@ -131,6 +156,8 @@ class RequirementsManager:
         ] = {}
         self.install_failure_history: set[str] = set()
         self.is_installed_cache: set[str] = set()
+        # Delegate installation execution to a dedicated installer
+        self.installer = RequirementsInstaller(hass)
 
     async def async_get_integration_with_requirements(
         self, domain: str, done: set[str] | None = None
@@ -296,11 +323,8 @@ class RequirementsManager:
         name: str,
         requirements: list[str],
     ) -> None:
-        """Install a requirement and save failures."""
-        kwargs = pip_kwargs(self.hass.config.config_dir)
-        installed, failures = await self.hass.async_add_executor_job(
-            _install_requirements_if_missing, requirements, kwargs
-        )
+        """Install requirements via installer and track results."""
+        installed, failures = await self.installer.async_install(requirements)
         self.is_installed_cache |= installed
         self.install_failure_history |= failures
         if failures:
