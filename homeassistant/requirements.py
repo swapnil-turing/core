@@ -125,12 +125,17 @@ class RequirementsManager:
     def __init__(self, hass: HomeAssistant) -> None:
         """Init the requirements manager."""
         self.hass = hass
+        # Global lock to serialize pip/uv operations which are not concurrency-safe
         self.pip_lock = asyncio.Lock()
         self.integrations_with_reqs: dict[
             str, Integration | asyncio.Future[Integration]
         ] = {}
         self.install_failure_history: set[str] = set()
         self.is_installed_cache: set[str] = set()
+        # Track in-flight installs by package name to coalesce concurrent requests
+        # from multiple integrations that depend on the same distribution.
+        # The future is resolved when the install attempt (success or failure) completes.
+        self._inflight_by_pkg: dict[str, asyncio.Future[None]] = {}
 
     async def async_get_integration_with_requirements(
         self, domain: str, done: set[str] | None = None
@@ -259,14 +264,67 @@ class RequirementsManager:
 
             requirements = [r for r in requirements if r not in skipped_requirements]
 
+        # Quick check against our local cache
         if not (missing := self._find_missing_requirements(requirements)):
             return
+
+        # Avoid retrying known failed requirements before doing any waiting/locking
         self._raise_for_failed_requirements(name, missing)
 
+        # If any of the required packages are currently being installed by another
+        # integration, wait for those installs to complete first. This reduces
+        # contention on the global pip lock and coalesces duplicate work.
+        inflight_futures: list[asyncio.Future[None]] = []
+        try:
+            for req in missing:
+                pkg_name = Requirement(req).name
+                if (fut := self._inflight_by_pkg.get(pkg_name)) is not None:
+                    inflight_futures.append(fut)
+        except Exception:  # noqa: BLE001
+            # If parsing fails for some reason, we ignore inflight optimization
+            # and fall back to the lock-protected install path.
+            inflight_futures = []
+
+        if inflight_futures:
+            # Wait for any in-flight installs for overlapping packages
+            await asyncio.gather(*inflight_futures, return_exceptions=True)
+            # Re-check after waiting; another task may have satisfied the reqs
+            if not (missing := self._find_missing_requirements(requirements)):
+                return
+            # Also raise for any that are still marked as failed
+            self._raise_for_failed_requirements(name, missing)
+
+        # Serialize actual installs to a single worker to avoid pip/uv races
         async with self.pip_lock:
             # Recalculate missing again now that we have the lock
-            if missing := self._find_missing_requirements(requirements):
+            if not (missing := self._find_missing_requirements(requirements)):
+                return
+
+            # Mark packages as in-flight by package name so parallel callers await us
+            created_futures: dict[str, asyncio.Future[None]] = {}
+            try:
+                for req in missing:
+                    pkg_name = Requirement(req).name
+                    if pkg_name not in self._inflight_by_pkg:
+                        fut = self.hass.loop.create_future()
+                        self._inflight_by_pkg[pkg_name] = fut
+                        created_futures[pkg_name] = fut
+
                 await self._async_process_requirements(name, missing)
+
+                # Success: resolve created futures
+                for pkg_name, fut in created_futures.items():
+                    if not fut.done():
+                        fut.set_result(None)
+            except BaseException as ex:  # Ensure we propagate failure to waiters
+                for pkg_name, fut in created_futures.items():
+                    if not fut.done():
+                        fut.set_exception(ex)
+                raise
+            finally:
+                # Cleanup our created futures from the inflight map
+                for pkg_name in created_futures:
+                    self._inflight_by_pkg.pop(pkg_name, None)
 
     def _find_missing_requirements(self, requirements: list[str]) -> list[str]:
         """Find requirements that are missing in the cache."""
