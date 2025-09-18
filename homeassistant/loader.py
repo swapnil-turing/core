@@ -1620,10 +1620,19 @@ class LoaderError(Exception):
 
 
 class IntegrationNotFound(LoaderError):
-    """Raised when a component is not found."""
+    """Raised when an integration cannot be found in the filesystem.
+
+    This exception is raised when:
+    - The integration directory doesn't exist
+    - The integration manifest.json is missing or invalid
+    - The integration __init__.py file is missing
+
+    Contrast with RequirementsNotFound which is raised when the integration
+    exists but its Python package requirements cannot be installed via pip.
+    """
 
     def __init__(self, domain: str) -> None:
-        """Initialize a component not found error."""
+        """Initialize an integration not found error."""
         super().__init__(f"Integration '{domain}' not found.")
         self.domain = domain
 

@@ -32,10 +32,21 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class RequirementsNotFound(HomeAssistantError):
-    """Raised when a component is not found."""
+    """Raised when Python package requirements for an integration cannot be satisfied.
+
+    This exception is raised when pip fails to install required packages for an
+    integration. This typically happens when:
+    - A required package doesn't exist on PyPI
+    - A package version conflict cannot be resolved
+    - Network issues prevent package installation
+    - The package fails to install due to compilation errors
+
+    Contrast with IntegrationNotFound which is raised when the integration itself
+    (manifest.json, __init__.py, etc.) cannot be found in the filesystem.
+    """
 
     def __init__(self, domain: str, requirements: list[str]) -> None:
-        """Initialize a component not found error."""
+        """Initialize a requirements not found error."""
         super().__init__(f"Requirements for {domain} not found: {requirements}.")
         self.domain = domain
         self.requirements = requirements
@@ -46,9 +57,12 @@ async def async_get_integration_with_requirements(
 ) -> Integration:
     """Get an integration with all requirements installed, including the dependencies.
 
-    This can raise IntegrationNotFound if manifest or integration
-    is invalid, RequirementNotFound if there was some type of
-    failure to install requirements.
+    Raises:
+        IntegrationNotFound: If the integration manifest or files cannot be found
+            in the filesystem. This means the integration itself doesn't exist.
+        RequirementsNotFound: If the integration exists but its Python package
+            requirements cannot be installed. This means the integration was found
+            but pip failed to install its dependencies.
     """
     manager = _async_get_manager(hass)
     return await manager.async_get_integration_with_requirements(domain)
@@ -60,7 +74,15 @@ async def async_process_requirements(
     """Install the requirements for a component or platform.
 
     This method is a coroutine. It will raise RequirementsNotFound
-    if an requirement can't be satisfied.
+    if a requirement can't be satisfied, which typically happens when:
+    - A required package doesn't exist on PyPI
+    - A package version conflict cannot be resolved
+    - Network issues prevent package installation
+    - The package fails to install due to compilation errors
+
+    Note: This function does not raise IntegrationNotFound. That exception
+    is raised when the integration itself cannot be found, not when its
+    dependencies fail to install.
     """
     await _async_get_manager(hass).async_process_requirements(name, requirements)
 
@@ -137,9 +159,12 @@ class RequirementsManager:
     ) -> Integration:
         """Get an integration with all requirements installed, including dependencies.
 
-        This can raise IntegrationNotFound if manifest or integration
-        is invalid, RequirementNotFound if there was some type of
-        failure to install requirements.
+        Raises:
+            IntegrationNotFound: If the integration manifest or files cannot be found
+                in the filesystem. This means the integration itself doesn't exist.
+            RequirementsNotFound: If the integration exists but its Python package
+                requirements cannot be installed. This means the integration was found
+                but pip failed to install its dependencies.
         """
         if done is None:
             done = {domain}
@@ -245,7 +270,15 @@ class RequirementsManager:
         """Install the requirements for a component or platform.
 
         This method is a coroutine. It will raise RequirementsNotFound
-        if an requirement can't be satisfied.
+        if a requirement can't be satisfied, which typically happens when:
+        - A required package doesn't exist on PyPI
+        - A package version conflict cannot be resolved
+        - Network issues prevent package installation
+        - The package fails to install due to compilation errors
+
+        Note: This function does not raise IntegrationNotFound. That exception
+        is raised when the integration itself cannot be found, not when its
+        dependencies fail to install.
         """
         if self.hass.config.skip_pip_packages:
             skipped_requirements = {
@@ -278,7 +311,12 @@ class RequirementsManager:
         """Raise for failed installing integration requirements.
 
         Raise RequirementsNotFound so we do not keep trying requirements
-        that have already failed.
+        that have already failed. This is different from IntegrationNotFound
+        which would be raised if the integration itself doesn't exist.
+
+        RequirementsNotFound indicates the integration exists but its
+        dependencies couldn't be installed, while IntegrationNotFound
+        indicates the integration itself couldn't be found.
         """
         for req in missing:
             if req in self.install_failure_history:
