@@ -657,3 +657,47 @@ async def test_discovery_requirements_dhcp(hass: HomeAssistant) -> None:
 
     assert len(mock_process.mock_calls) == 2  # dhcp does not depend on http
     assert mock_process.mock_calls[0][1][1] == dhcp.requirements
+
+
+async def test_async_clear_install_history_resets_state(hass: HomeAssistant) -> None:
+    """Test that async_clear_install_history correctly resets the install failure history."""
+    # Get the requirements manager
+    manager = _async_get_manager(hass)
+
+    # Add some items to the install failure history
+    manager.install_failure_history.update({"package1==1.0.0", "package2==2.0.0"})
+
+    # Verify the history is not empty
+    assert len(manager.install_failure_history) == 2
+    assert "package1==1.0.0" in manager.install_failure_history
+    assert "package2==2.0.0" in manager.install_failure_history
+
+    # Clear the install history
+    async_clear_install_history(hass)
+
+    # Verify the history is now empty
+    assert len(manager.install_failure_history) == 0
+    assert "package1==1.0.0" not in manager.install_failure_history
+    assert "package2==2.0.0" not in manager.install_failure_history
+
+
+async def test_async_clear_install_history_does_not_affect_other_state(hass: HomeAssistant) -> None:
+    """Test that async_clear_install_history only affects install failure history."""
+    # Get the requirements manager
+    manager = _async_get_manager(hass)
+
+    # Add some items to both install failure history and is_installed_cache
+    manager.install_failure_history.update({"failed_package==1.0.0"})
+    manager.is_installed_cache.update({"installed_package==2.0.0"})
+
+    # Verify both sets have items
+    assert len(manager.install_failure_history) == 1
+    assert len(manager.is_installed_cache) == 1
+
+    # Clear the install history
+    async_clear_install_history(hass)
+
+    # Verify only install failure history was cleared
+    assert len(manager.install_failure_history) == 0
+    assert len(manager.is_installed_cache) == 1  # Should remain unchanged
+    assert "installed_package==2.0.0" in manager.is_installed_cache
