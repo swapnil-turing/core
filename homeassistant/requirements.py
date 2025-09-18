@@ -113,7 +113,17 @@ def _install_requirements_if_missing(
     failures: set[str] = set()
     for req in requirements:
         if pkg_util.is_installed(req) or _install_with_retry(req, kwargs):
-            installed.add(req)
+            # Validate that the package can actually be imported. This catches
+            # cases where the install succeeded but import fails due to
+            # environment conflicts (e.g., incompatible wheels, path issues).
+            if pkg_util.can_import(req):
+                installed.add(req)
+            else:
+                _LOGGER.error(
+                    "Requirement %s installed but failed to import; this may indicate an environment conflict",
+                    req,
+                )
+                failures.add(req)
             continue
         failures.add(req)
     return installed, failures

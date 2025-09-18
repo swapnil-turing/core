@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from functools import cache
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import PackageNotFoundError, version, distribution
 import logging
 import os
 from pathlib import Path
@@ -89,6 +89,65 @@ def is_installed(requirement_str: str) -> bool:
         return req.specifier.contains(installed_version, prereleases=True)
     except PackageNotFoundError:
         return False
+
+
+
+def can_import(requirement_str: str) -> bool:
+    """Check if the distribution behind a requirement can be imported.
+
+    Parses the requirement to a distribution name, resolves its top-level
+    import names (via top_level.txt when available), and attempts an import.
+    Returns False if import fails which typically indicates an environment
+    conflict (e.g., incompatible binary wheels, path issues).
+    """
+    from importlib import import_module, invalidate_caches
+    from packaging.requirements import InvalidRequirement, Requirement
+
+    try:
+        req = Requirement(requirement_str)
+    except InvalidRequirement:
+        # Support URL fragments (e.g. git+...#pkg>=1)
+        from urllib.parse import urlparse
+
+        try:
+            req = Requirement(urlparse(requirement_str).fragment)
+        except InvalidRequirement:
+            _LOGGER.error("Invalid requirement '%s'", requirement_str)
+            return False
+
+    # Resolve top-level import names for the given distribution
+    try:
+        dist = distribution(req.name)
+    except PackageNotFoundError:
+        return False
+
+    top_level: list[str] = []
+    try:
+        # Prefer metadata-provided top_level mapping
+        content = dist.read_text("top_level.txt")
+        if content:
+            top_level = [line.strip() for line in content.splitlines() if line.strip()]
+    except Exception:  # noqa: BLE001
+        # Best-effort only; fall back below
+        top_level = []
+
+    if not top_level:
+        # Fallback heuristic: import normalized distribution name
+        top_level = [req.name.replace("-", "_")]
+
+    # Attempt import of at least one top-level module
+    last_err: Exception | None = None
+    invalidate_caches()
+    for mod in top_level:
+        try:
+            import_module(mod)
+            return True
+        except Exception as err:  # noqa: BLE001
+            last_err = err
+
+    if last_err is not None:
+        _LOGGER.debug("Import check failed for %s: %s", req.name, last_err)
+    return False
 
 
 _UV_ENV_PYTHON_VARS = (
