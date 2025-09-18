@@ -16,6 +16,7 @@ from .exceptions import HomeAssistantError
 from .helpers import singleton
 from .loader import Integration, IntegrationNotFound, async_get_integration
 from .util import package as pkg_util
+from .util.async_ import gather_with_limited_concurrency
 
 # The default is too low when the internet connection is satellite or high latency
 PIP_TIMEOUT = 60
@@ -125,12 +126,17 @@ class RequirementsManager:
     def __init__(self, hass: HomeAssistant) -> None:
         """Init the requirements manager."""
         self.hass = hass
-        self.pip_lock = asyncio.Lock()
+        # Use separate locks for different operations to reduce contention
+        self._pip_install_lock = asyncio.Lock()
+        self._cache_lock = asyncio.Lock()
+        self._integration_lock = asyncio.Lock()
         self.integrations_with_reqs: dict[
             str, Integration | asyncio.Future[Integration]
         ] = {}
         self.install_failure_history: set[str] = set()
         self.is_installed_cache: set[str] = set()
+        # Track currently installing requirements to avoid duplicate installs
+        self._installing_requirements: dict[str, asyncio.Future[bool]] = {}
 
     async def async_get_integration_with_requirements(
         self, domain: str, done: set[str] | None = None
@@ -146,13 +152,19 @@ class RequirementsManager:
         else:
             done.add(domain)
 
-        cache = self.integrations_with_reqs
-        if int_or_fut := cache.get(domain):
-            if isinstance(int_or_fut, Integration):
-                return int_or_fut
-            return await int_or_fut
+        # Use separate lock for integration cache access
+        async with self._integration_lock:
+            cache = self.integrations_with_reqs
+            if int_or_fut := cache.get(domain):
+                if isinstance(int_or_fut, Integration):
+                    return int_or_fut
+                # Return the existing future to avoid duplicate work
+                return await int_or_fut
 
-        future = cache[domain] = self.hass.loop.create_future()
+            # Create a future to track this integration's loading
+            future = self.hass.loop.create_future()
+            cache[domain] = future
+
         try:
             integration = await async_get_integration(self.hass, domain)
             if not self.hass.config.skip_pip:
@@ -161,7 +173,8 @@ class RequirementsManager:
             # We do not cache failures as we want to retry, or
             # else people can't fix it and then restart, because
             # their config will never be valid.
-            del cache[domain]
+            async with self._integration_lock:
+                cache.pop(domain, None)
             future.set_exception(ex)
             with contextlib.suppress(BaseException):
                 # Clear the flag as its normal that nothing
@@ -170,7 +183,9 @@ class RequirementsManager:
                 await future
             raise
 
-        cache[domain] = integration
+        # Update cache with successful integration
+        async with self._integration_lock:
+            cache[domain] = integration
         future.set_result(integration)
         return integration
 
@@ -183,48 +198,49 @@ class RequirementsManager:
                 integration.domain, integration.requirements
             )
 
-        cache = self.integrations_with_reqs
+        # Use separate lock for integration cache access
+        async with self._integration_lock:
+            cache = self.integrations_with_reqs
 
-        deps_to_check = {
-            dep
-            for dep in integration.dependencies + integration.after_dependencies
-            if dep not in done
-            # If the dep is in the cache and it's an Integration
-            # it's already been checked for the requirements and we should
-            # not check it again.
-            and (
-                not (cached_integration := cache.get(dep))
-                or type(cached_integration) is not Integration
-            )
-        }
-
-        for check_domain, to_check in DISCOVERY_INTEGRATIONS.items():
-            if (
-                check_domain not in done
-                and check_domain not in deps_to_check
-                # If the integration is in the cache and it's an Integration
+            deps_to_check = {
+                dep
+                for dep in integration.dependencies + integration.after_dependencies
+                if dep not in done
+                # If the dep is in the cache and it's an Integration
                 # it's already been checked for the requirements and we should
                 # not check it again.
                 and (
-                    not (cached_integration := cache.get(check_domain))
+                    not (cached_integration := cache.get(dep))
                     or type(cached_integration) is not Integration
                 )
-                and any(check in integration.manifest for check in to_check)
-            ):
-                deps_to_check.add(check_domain)
+            }
 
-        if not deps_to_check:
-            return
+            for check_domain, to_check in DISCOVERY_INTEGRATIONS.items():
+                if (
+                    check_domain not in done
+                    and check_domain not in deps_to_check
+                    # If the integration is in the cache and it's an Integration
+                    # it's already been checked for the requirements and we should
+                    # not check it again.
+                    and (
+                        not (cached_integration := cache.get(check_domain))
+                        or type(cached_integration) is not Integration
+                    )
+                    and any(check in integration.manifest for check in to_check)
+                ):
+                    deps_to_check.add(check_domain)
+
+            if not deps_to_check:
+                return
+
+        # Process dependencies concurrently with limited concurrency
+        # to avoid overwhelming the system
+        from homeassistant.util.async_ import gather_with_limited_concurrency
 
         exceptions: list[Exception] = []
-        # We don't create tasks here since everything waits for the pip lock
-        # anyways and we want to make sure we don't start a bunch of tasks
-        # that will just wait for the lock.
-        for dep in deps_to_check:
-            # We want all the async_get_integration_with_requirements calls to
-            # happen even if one fails. So we catch the exception and store it
-            # to raise the first one after all are done to behave like asyncio
-            # gather.
+
+        # Create tasks for concurrent dependency processing
+        async def _process_dep(dep: str) -> None:
             try:
                 await self.async_get_integration_with_requirements(dep, done)
             except IntegrationNotFound as ex:
@@ -235,6 +251,10 @@ class RequirementsManager:
                     exceptions.append(ex)
             except Exception as ex:  # noqa: BLE001
                 exceptions.insert(0, ex)
+
+        # Process dependencies concurrently with a reasonable limit
+        # to balance performance and resource usage
+        await gather_with_limited_concurrency(5, *[_process_dep(dep) for dep in deps_to_check])
 
         if exceptions:
             raise exceptions[0]
@@ -259,14 +279,88 @@ class RequirementsManager:
 
             requirements = [r for r in requirements if r not in skipped_requirements]
 
+        # Check cache first without holding any locks
         if not (missing := self._find_missing_requirements(requirements)):
             return
+
         self._raise_for_failed_requirements(name, missing)
 
-        async with self.pip_lock:
-            # Recalculate missing again now that we have the lock
-            if missing := self._find_missing_requirements(requirements):
-                await self._async_process_requirements(name, missing)
+        # Use fine-grained locking: only lock during actual installation
+        # and use requirement-specific locking to allow concurrent installs
+        await self._async_install_requirements_concurrently(name, missing)
+
+    async def _async_install_requirements_concurrently(
+        self, name: str, requirements: list[str]
+    ) -> None:
+        """Install requirements concurrently with fine-grained locking."""
+        # Create tasks for each requirement, reusing existing install futures
+        install_tasks = []
+        for req in requirements:
+            # Check if this requirement is already being installed
+            async with self._cache_lock:
+                if req in self._installing_requirements:
+                    # Wait for the existing install to complete
+                    install_tasks.append(self._installing_requirements[req])
+                else:
+                    # Create a new install task
+                    future = self.hass.loop.create_future()
+                    self._installing_requirements[req] = future
+                    install_tasks.append(
+                        self._async_install_single_requirement(req, future)
+                    )
+
+        # Wait for all installs to complete
+        results = await asyncio.gather(*install_tasks, return_exceptions=True)
+
+        # Process results and update caches
+        failures = []
+        for req, result in zip(requirements, results):
+            if isinstance(result, Exception):
+                failures.append(req)
+                _LOGGER.error("Failed to install %s: %s", req, result)
+            elif not result:
+                failures.append(req)
+
+        if failures:
+            raise RequirementsNotFound(name, failures)
+
+    async def _async_install_single_requirement(
+        self, requirement: str, future: asyncio.Future[bool]
+    ) -> bool:
+        """Install a single requirement with proper locking."""
+        try:
+            # Use pip lock only for the actual installation
+            async with self._pip_install_lock:
+                # Double-check cache after acquiring lock
+                async with self._cache_lock:
+                    if requirement in self.is_installed_cache:
+                        future.set_result(True)
+                        return True
+
+                # Install the requirement
+                kwargs = pip_kwargs(self.hass.config.config_dir)
+                result = await self.hass.async_add_executor_job(
+                    _install_with_retry, requirement, kwargs
+                )
+
+                # Update caches
+                async with self._cache_lock:
+                    if result:
+                        self.is_installed_cache.add(requirement)
+                    else:
+                        self.install_failure_history.add(requirement)
+
+                    # Clean up installing tracking
+                    self._installing_requirements.pop(requirement, None)
+
+                future.set_result(result)
+                return result
+
+        except Exception as ex:
+            async with self._cache_lock:
+                self._installing_requirements.pop(requirement, None)
+            future.set_exception(ex)
+            raise
 
     def _find_missing_requirements(self, requirements: list[str]) -> list[str]:
         """Find requirements that are missing in the cache."""
@@ -311,9 +405,16 @@ class RequirementsManager:
         requirements: set[str],
     ) -> None:
         """Load the installed version of requirements."""
-        if not (requirements_to_check := requirements - self.is_installed_cache):
-            return
+        # Use cache lock for thread-safe cache access
+        async with self._cache_lock:
+            if not (requirements_to_check := requirements - self.is_installed_cache):
+                return
 
-        self.is_installed_cache |= await self.hass.async_add_executor_job(
+        # Load versions outside of lock to avoid blocking
+        loaded_versions = await self.hass.async_add_executor_job(
             pkg_util.get_installed_versions, requirements_to_check
         )
+
+        # Update cache with lock
+        async with self._cache_lock:
+            self.is_installed_cache |= loaded_versions
