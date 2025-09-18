@@ -32,10 +32,10 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class RequirementsNotFound(HomeAssistantError):
-    """Raised when a component is not found."""
+    """Raised when integration requirements cannot be installed or satisfied."""
 
     def __init__(self, domain: str, requirements: list[str]) -> None:
-        """Initialize a component not found error."""
+        """Initialize the RequirementsNotFound error."""
         super().__init__(f"Requirements for {domain} not found: {requirements}.")
         self.domain = domain
         self.requirements = requirements
@@ -44,11 +44,11 @@ class RequirementsNotFound(HomeAssistantError):
 async def async_get_integration_with_requirements(
     hass: HomeAssistant, domain: str
 ) -> Integration:
-    """Get an integration with all requirements installed, including the dependencies.
+    """Get an integration with all requirements installed, including its dependencies.
 
-    This can raise IntegrationNotFound if manifest or integration
-    is invalid, RequirementNotFound if there was some type of
-    failure to install requirements.
+    Raises:
+    - IntegrationNotFound: The integration domain does not exist or its manifest is invalid.
+    - RequirementsNotFound: One or more Python package requirements could not be installed or were previously recorded as failed.
     """
     manager = _async_get_manager(hass)
     return await manager.async_get_integration_with_requirements(domain)
@@ -59,8 +59,8 @@ async def async_process_requirements(
 ) -> None:
     """Install the requirements for a component or platform.
 
-    This method is a coroutine. It will raise RequirementsNotFound
-    if an requirement can't be satisfied.
+    Raises RequirementsNotFound if a requirement cannot be installed or has previously failed.
+
     """
     await _async_get_manager(hass).async_process_requirements(name, requirements)
 
@@ -135,11 +135,11 @@ class RequirementsManager:
     async def async_get_integration_with_requirements(
         self, domain: str, done: set[str] | None = None
     ) -> Integration:
-        """Get an integration with all requirements installed, including dependencies.
+        """Get an integration with all requirements installed, including its dependencies.
 
-        This can raise IntegrationNotFound if manifest or integration
-        is invalid, RequirementNotFound if there was some type of
-        failure to install requirements.
+        Raises:
+        - IntegrationNotFound: The integration domain does not exist or its manifest is invalid.
+        - RequirementsNotFound: One or more Python package requirements could not be installed or were previously recorded as failed.
         """
         if done is None:
             done = {domain}
@@ -244,8 +244,8 @@ class RequirementsManager:
     ) -> None:
         """Install the requirements for a component or platform.
 
-        This method is a coroutine. It will raise RequirementsNotFound
-        if an requirement can't be satisfied.
+        Raises RequirementsNotFound if a requirement cannot be installed or has previously failed.
+
         """
         if self.hass.config.skip_pip_packages:
             skipped_requirements = {
