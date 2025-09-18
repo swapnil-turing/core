@@ -152,7 +152,20 @@ class RequirementsManager:
                 return int_or_fut
             return await int_or_fut
 
-        future = cache[domain] = self.hass.loop.create_future()
+        # Create future first to prevent race conditions where multiple coroutines
+        # try to process the same integration simultaneously
+        future = self.hass.loop.create_future()
+
+        # Use setdefault to atomically set the future if it doesn't exist
+        existing = cache.setdefault(domain, future)
+
+        # If another coroutine already set a future, wait for it
+        if existing is not future:
+            if isinstance(existing, Integration):
+                return existing
+            return await existing
+
+        # We are the first coroutine to process this integration
         try:
             integration = await async_get_integration(self.hass, domain)
             if not self.hass.config.skip_pip:
@@ -161,7 +174,7 @@ class RequirementsManager:
             # We do not cache failures as we want to retry, or
             # else people can't fix it and then restart, because
             # their config will never be valid.
-            del cache[domain]
+            cache.pop(domain, None)  # Use pop to avoid KeyError
             future.set_exception(ex)
             with contextlib.suppress(BaseException):
                 # Clear the flag as its normal that nothing
@@ -259,14 +272,14 @@ class RequirementsManager:
 
             requirements = [r for r in requirements if r not in skipped_requirements]
 
-        if not (missing := self._find_missing_requirements(requirements)):
-            return
-        self._raise_for_failed_requirements(name, missing)
-
         async with self.pip_lock:
-            # Recalculate missing again now that we have the lock
-            if missing := self._find_missing_requirements(requirements):
-                await self._async_process_requirements(name, missing)
+            # Check for missing requirements while holding the lock to prevent race conditions
+            if not (missing := self._find_missing_requirements(requirements)):
+                return
+            self._raise_for_failed_requirements(name, missing)
+
+            # Process the missing requirements
+            await self._async_process_requirements(name, missing)
 
     def _find_missing_requirements(self, requirements: list[str]) -> list[str]:
         """Find requirements that are missing in the cache."""
@@ -301,6 +314,7 @@ class RequirementsManager:
         installed, failures = await self.hass.async_add_executor_job(
             _install_requirements_if_missing, requirements, kwargs
         )
+        # Update caches while holding the pip_lock to ensure thread safety
         self.is_installed_cache |= installed
         self.install_failure_history |= failures
         if failures:
@@ -311,9 +325,10 @@ class RequirementsManager:
         requirements: set[str],
     ) -> None:
         """Load the installed version of requirements."""
-        if not (requirements_to_check := requirements - self.is_installed_cache):
-            return
+        async with self.pip_lock:
+            if not (requirements_to_check := requirements - self.is_installed_cache):
+                return
 
-        self.is_installed_cache |= await self.hass.async_add_executor_job(
-            pkg_util.get_installed_versions, requirements_to_check
-        )
+            self.is_installed_cache |= await self.hass.async_add_executor_job(
+                pkg_util.get_installed_versions, requirements_to_check
+            )

@@ -313,6 +313,97 @@ async def test_get_integration_with_requirements_concurrency(
     assert process_integration_calls == 1
 
 
+async def test_concurrent_requirement_installation_race_condition(
+    hass: HomeAssistant,
+) -> None:
+    """Test that concurrent requirement installation doesn't have race conditions."""
+    hass.config.skip_pip = False
+
+    # Create multiple integrations with the same requirement
+    mock_integration(
+        hass, MockModule("test_component_1", requirements=["shared-package==1.0.0"])
+    )
+    mock_integration(
+        hass, MockModule("test_component_2", requirements=["shared-package==1.0.0"])
+    )
+    mock_integration(
+        hass, MockModule("test_component_3", requirements=["shared-package==1.0.0"])
+    )
+
+    install_calls = []
+    is_installed_calls = []
+
+    def mock_install_package(requirement, **kwargs):
+        install_calls.append(requirement)
+        # Simulate some delay in installation
+        import time
+        time.sleep(0.001)
+        return True
+
+    def mock_is_installed(requirement):
+        is_installed_calls.append(requirement)
+        return requirement in hass.data.get("installed_packages", set())
+
+    with (
+        patch("homeassistant.util.package.is_installed", side_effect=mock_is_installed),
+        patch("homeassistant.util.package.install_package", side_effect=mock_install_package),
+    ):
+        # Simulate concurrent attempts to install the same requirement
+        tasks = [
+            async_get_integration_with_requirements(hass, "test_component_1"),
+            async_get_integration_with_requirements(hass, "test_component_2"),
+            async_get_integration_with_requirements(hass, "test_component_3"),
+        ]
+
+        results = await asyncio.gather(*tasks)
+
+        # All integrations should be loaded successfully
+        assert all(result.domain in ["test_component_1", "test_component_2", "test_component_3"] for result in results)
+
+        # The shared package should only be installed once due to our race condition fix
+        assert install_calls.count("shared-package==1.0.0") == 1
+
+        # But is_installed might be called multiple times due to concurrent checks
+        assert is_installed_calls.count("shared-package==1.0.0") >= 1
+
+
+async def test_requirement_cache_race_condition(
+    hass: HomeAssistant,
+) -> None:
+    """Test that requirement cache updates are thread-safe."""
+    hass.config.skip_pip = False
+
+    mock_integration(
+        hass, MockModule("test_component", requirements=["test-package==1.0.0"])
+    )
+
+    # Track cache updates
+    cache_updates = []
+
+    original_update = _async_get_manager(hass).is_installed_cache.__ior__
+
+    def track_cache_update(other):
+        cache_updates.append(other)
+        return original_update(other)
+
+    with (
+        patch("homeassistant.util.package.is_installed", return_value=False),
+        patch("homeassistant.util.package.install_package", return_value=True),
+        patch.object(_async_get_manager(hass).is_installed_cache, "__ior__", side_effect=track_cache_update),
+    ):
+        # Multiple concurrent calls should not cause duplicate installations
+        tasks = [
+            async_process_requirements(hass, f"test_component_{i}", ["test-package==1.0.0"])
+            for i in range(5)
+        ]
+
+        await asyncio.gather(*tasks)
+
+        # The package should be added to cache only once
+        assert len(cache_updates) == 1
+        assert "test-package==1.0.0" in cache_updates[0]
+
+
 async def test_get_integration_with_requirements_pip_install_fails_two_passes(
     hass: HomeAssistant,
 ) -> None:
