@@ -297,6 +297,7 @@ async def async_setup_hass(
         hass.config.safe_mode = runtime_config.safe_mode
         hass.config.skip_pip = runtime_config.skip_pip
         hass.config.skip_pip_packages = runtime_config.skip_pip_packages
+        hass.config.dry_run_requirements = runtime_config.dry_run_requirements
 
         return hass
 
@@ -305,6 +306,11 @@ async def async_setup_hass(
     if runtime_config.skip_pip or runtime_config.skip_pip_packages:
         _LOGGER.warning(
             "Skipping pip installation of required modules. This may cause issues"
+        )
+
+    if runtime_config.dry_run_requirements:
+        _LOGGER.info(
+            "Running in dry-run mode for requirements. Package installation will be simulated only"
         )
 
     if not await conf_util.async_ensure_config_exists(hass):

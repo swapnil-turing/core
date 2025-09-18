@@ -184,3 +184,40 @@ async def async_get_user_site(deps_dir: str) -> str:
     )
     stdout, _ = await process.communicate()
     return stdout.decode().strip()
+
+
+def simulate_package_install(requirements: list[str]) -> tuple[set[str], set[str], set[str]]:
+    """Simulate package installation and return which packages would be installed, skipped, or failed.
+
+    This function checks if packages are already installed and simulates what would happen
+    during installation without actually installing anything.
+
+    Returns:
+        tuple: (would_be_installed, already_installed, would_fail)
+            - would_be_installed: packages that would be installed (not currently installed)
+            - already_installed: packages that are already installed and meet requirements
+            - would_fail: packages that would fail to install (invalid requirements, etc.)
+    """
+    would_be_installed: set[str] = set()
+    already_installed: set[str] = set()
+    would_fail: set[str] = set()
+
+    for req in requirements:
+        try:
+            if is_installed(req):
+                already_installed.add(req)
+                _LOGGER.info("Package %s is already installed and meets requirements", req)
+            else:
+                # Check if requirement is valid
+                try:
+                    Requirement(req)
+                    would_be_installed.add(req)
+                    _LOGGER.info("Package %s would be installed", req)
+                except InvalidRequirement:
+                    would_fail.add(req)
+                    _LOGGER.warning("Package %s has invalid requirement format", req)
+        except Exception:
+            would_fail.add(req)
+            _LOGGER.warning("Package %s would fail to install due to unknown error", req)
+
+    return would_be_installed, already_installed, would_fail

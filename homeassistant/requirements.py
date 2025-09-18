@@ -72,6 +72,15 @@ async def async_load_installed_versions(
     await _async_get_manager(hass).async_load_installed_versions(requirements)
 
 
+def get_dry_run_summary(hass: HomeAssistant) -> str:
+    """Get a comprehensive summary of dry-run results.
+
+    Returns a formatted string with statistics about what would happen
+    if requirements were actually installed.
+    """
+    return _async_get_manager(hass).get_dry_run_summary()
+
+
 @callback
 @singleton.singleton(DATA_REQUIREMENTS_MANAGER)
 def _async_get_manager(hass: HomeAssistant) -> RequirementsManager:
@@ -131,6 +140,14 @@ class RequirementsManager:
         ] = {}
         self.install_failure_history: set[str] = set()
         self.is_installed_cache: set[str] = set()
+
+        # Dry-run tracking
+        self.dry_run_stats: dict[str, dict[str, set[str]]] = {
+            "would_install": set(),
+            "already_installed": set(),
+            "would_fail": set(),
+            "skipped": set(),
+        }
 
     async def async_get_integration_with_requirements(
         self, domain: str, done: set[str] | None = None
@@ -247,6 +264,12 @@ class RequirementsManager:
         This method is a coroutine. It will raise RequirementsNotFound
         if an requirement can't be satisfied.
         """
+        if self.hass.config.dry_run_requirements:
+            _LOGGER.info(
+                "[DRY RUN] Processing requirements for %s: %s",
+                name, ", ".join(requirements)
+            )
+
         if self.hass.config.skip_pip_packages:
             skipped_requirements = {
                 req
@@ -255,17 +278,38 @@ class RequirementsManager:
             }
 
             for req in skipped_requirements:
-                _LOGGER.warning("Skipping requirement %s. This may cause issues", req)
+                if self.hass.config.dry_run_requirements:
+                    _LOGGER.info("[DRY RUN] Skipping requirement %s", req)
+                    self.dry_run_stats["skipped"].add(req)
+                else:
+                    _LOGGER.warning("Skipping requirement %s. This may cause issues", req)
 
             requirements = [r for r in requirements if r not in skipped_requirements]
 
         if not (missing := self._find_missing_requirements(requirements)):
+            if self.hass.config.dry_run_requirements:
+                _LOGGER.info(
+                    "[DRY RUN] All requirements for %s are already satisfied",
+                    name
+                )
             return
+
+        if self.hass.config.dry_run_requirements:
+            _LOGGER.info(
+                "[DRY RUN] Missing requirements for %s: %s",
+                name, ", ".join(missing)
+            )
+
         self._raise_for_failed_requirements(name, missing)
 
         async with self.pip_lock:
             # Recalculate missing again now that we have the lock
             if missing := self._find_missing_requirements(requirements):
+                if self.hass.config.dry_run_requirements:
+                    _LOGGER.info(
+                        "[DRY RUN] Processing missing requirements for %s: %s",
+                        name, ", ".join(missing)
+                    )
                 await self._async_process_requirements(name, missing)
 
     def _find_missing_requirements(self, requirements: list[str]) -> list[str]:
@@ -297,6 +341,44 @@ class RequirementsManager:
         requirements: list[str],
     ) -> None:
         """Install a requirement and save failures."""
+        # Handle dry-run mode
+        if self.hass.config.dry_run_requirements:
+            would_install, already_installed, would_fail = await self.hass.async_add_executor_job(
+                pkg_util.simulate_package_install, requirements
+            )
+
+            # Track dry-run statistics
+            self.dry_run_stats["would_install"] |= would_install
+            self.dry_run_stats["already_installed"] |= already_installed
+            self.dry_run_stats["would_fail"] |= would_fail
+
+            # Log dry-run results
+            if would_install:
+                _LOGGER.info(
+                    "[DRY RUN] Component %s would install packages: %s",
+                    name, ", ".join(would_install)
+                )
+            if already_installed:
+                _LOGGER.info(
+                    "[DRY RUN] Component %s has already installed packages: %s",
+                    name, ", ".join(already_installed)
+                )
+            if would_fail:
+                _LOGGER.warning(
+                    "[DRY RUN] Component %s would fail to install packages: %s",
+                    name, ", ".join(would_fail)
+                )
+
+            # Update cache with packages that are already installed
+            self.is_installed_cache |= already_installed
+
+            # In dry-run mode, we still want to know about packages that would fail
+            if would_fail:
+                raise RequirementsNotFound(name, list(would_fail))
+
+            return
+
+        # Normal installation mode
         kwargs = pip_kwargs(self.hass.config.config_dir)
         installed, failures = await self.hass.async_add_executor_job(
             _install_requirements_if_missing, requirements, kwargs
@@ -317,3 +399,64 @@ class RequirementsManager:
         self.is_installed_cache |= await self.hass.async_add_executor_job(
             pkg_util.get_installed_versions, requirements_to_check
         )
+
+    def get_dry_run_summary(self) -> str:
+        """Get a comprehensive summary of dry-run results.
+
+        Returns a formatted string with statistics about what would happen
+        if requirements were actually installed.
+        """
+        if not self.hass.config.dry_run_requirements:
+            return "Dry-run mode is not enabled"
+
+        stats = self.dry_run_stats
+        total_packages = len(stats["would_install"] | stats["already_installed"] | stats["would_fail"])
+
+        summary_lines = [
+            "=" * 60,
+            "DRY-RUN REQUIREMENTS SUMMARY",
+            "=" * 60,
+            f"Total packages processed: {total_packages}",
+            "",
+            "INSTALLATION BREAKDOWN:",
+            f"  ✓ Already installed: {len(stats['already_installed'])} packages",
+            f"  ➜ Would be installed: {len(stats['would_install'])} packages",
+            f"  ✗ Would fail to install: {len(stats['would_fail'])} packages",
+            "",
+        ]
+
+        if stats["already_installed"]:
+            summary_lines.extend([
+                "ALREADY INSTALLED PACKAGES:",
+                f"  {', '.join(sorted(stats['already_installed']))}",
+                "",
+            ])
+
+        if stats["would_install"]:
+            summary_lines.extend([
+                "PACKAGES THAT WOULD BE INSTALLED:",
+                f"  {', '.join(sorted(stats['would_install']))}",
+                "",
+            ])
+
+        if stats["would_fail"]:
+            summary_lines.extend([
+                "PACKAGES THAT WOULD FAIL TO INSTALL:",
+                f"  {', '.join(sorted(stats['would_fail']))}",
+                "",
+            ])
+
+        if stats["skipped"]:
+            summary_lines.extend([
+                "SKIPPED PACKAGES (via skip_pip_packages):",
+                f"  {', '.join(sorted(stats['skipped']))}",
+                "",
+            ])
+
+        success_rate = ((len(stats["already_installed"]) + len(stats["would_install"])) / total_packages * 100) if total_packages > 0 else 100
+        summary_lines.extend([
+            f"SUCCESS RATE: {success_rate:.1f}%",
+            "=" * 60,
+        ])
+
+        return "\n".join(summary_lines)

@@ -657,3 +657,149 @@ async def test_discovery_requirements_dhcp(hass: HomeAssistant) -> None:
 
     assert len(mock_process.mock_calls) == 2  # dhcp does not depend on http
     assert mock_process.mock_calls[0][1][1] == dhcp.requirements
+
+
+async def test_dry_run_mode_simulates_installation(hass: HomeAssistant) -> None:
+    """Test dry-run mode simulates installation without actually installing."""
+    hass.config.dry_run_requirements = True
+    hass.config.skip_pip = False
+
+    with (
+        patch("homeassistant.util.package.simulate_package_install") as mock_simulate,
+        patch("homeassistant.util.package.install_package") as mock_install,
+    ):
+        mock_simulate.return_value = (
+            {"test-package==1.0.0"},  # would_install
+            {"already-installed==1.0.0"},  # already_installed
+            set(),  # would_fail
+        )
+
+        await async_process_requirements(hass, "test_component", ["test-package==1.0.0", "already-installed==1.0.0"])
+
+        # Verify simulation was called but actual installation was not
+        mock_simulate.assert_called_once_with(["test-package==1.0.0", "already-installed==1.0.0"])
+        mock_install.assert_not_called()
+
+
+async def test_dry_run_mode_tracks_statistics(hass: HomeAssistant) -> None:
+    """Test dry-run mode tracks installation statistics."""
+    hass.config.dry_run_requirements = True
+    hass.config.skip_pip = False
+
+    manager = _async_get_manager(hass)
+
+    with patch("homeassistant.util.package.simulate_package_install") as mock_simulate:
+        mock_simulate.return_value = (
+            {"test-package==1.0.0"},  # would_install
+            {"already-installed==1.0.0"},  # already_installed
+            {"invalid-package=="},  # would_fail
+        )
+
+        await manager.async_process_requirements("test_component", ["test-package==1.0.0", "already-installed==1.0.0", "invalid-package=="])
+
+        # Check that statistics were tracked
+        assert "test-package==1.0.0" in manager.dry_run_stats["would_install"]
+        assert "already-installed==1.0.0" in manager.dry_run_stats["already_installed"]
+        assert "invalid-package==" in manager.dry_run_stats["would_fail"]
+
+
+async def test_dry_run_mode_generates_summary_report(hass: HomeAssistant) -> None:
+    """Test dry-run mode generates comprehensive summary report."""
+    hass.config.dry_run_requirements = True
+    hass.config.skip_pip = False
+
+    manager = _async_get_manager(hass)
+
+    # Populate some dry-run statistics
+    manager.dry_run_stats["would_install"] = {"test-package==1.0.0", "another-package==2.0.0"}
+    manager.dry_run_stats["already_installed"] = {"installed-package==1.0.0"}
+    manager.dry_run_stats["would_fail"] = {"invalid-package=="}
+    manager.dry_run_stats["skipped"] = {"skipped-package==1.0.0"}
+
+    summary = manager.get_dry_run_summary()
+
+    # Verify summary contains expected information
+    assert "DRY-RUN REQUIREMENTS SUMMARY" in summary
+    assert "Total packages processed: 4" in summary
+    assert "Already installed: 1 packages" in summary
+    assert "Would be installed: 2 packages" in summary
+    assert "Would fail to install: 1 packages" in summary
+    assert "test-package==1.0.0" in summary
+    assert "installed-package==1.0.0" in summary
+    assert "invalid-package==" in summary
+    assert "SUCCESS RATE: 75.0%" in summary
+
+
+async def test_dry_run_mode_with_skip_pip_packages(hass: HomeAssistant) -> None:
+    """Test dry-run mode with skip_pip_packages configuration."""
+    hass.config.dry_run_requirements = True
+    hass.config.skip_pip = False
+    hass.config.skip_pip_packages = ["test-package"]
+
+    manager = _async_get_manager(hass)
+
+    with patch("homeassistant.util.package.simulate_package_install") as mock_simulate:
+        mock_simulate.return_value = (
+            set(),  # would_install
+            set(),  # already_installed
+            set(),  # would_fail
+        )
+
+        await manager.async_process_requirements("test_component", ["test-package==1.0.0", "other-package==2.0.0"])
+
+        # Verify that skipped packages are tracked
+        assert "test-package==1.0.0" in manager.dry_run_stats["skipped"]
+        assert "other-package==2.0.0" not in manager.dry_run_stats["skipped"]
+
+        # Verify simulation was called only with non-skipped packages
+        mock_simulate.assert_called_once_with(["other-package==2.0.0"])
+
+
+async def test_dry_run_mode_fails_on_invalid_requirements(hass: HomeAssistant) -> None:
+    """Test dry-run mode fails when requirements are invalid."""
+    hass.config.dry_run_requirements = True
+    hass.config.skip_pip = False
+
+    with patch("homeassistant.util.package.simulate_package_install") as mock_simulate:
+        mock_simulate.return_value = (
+            set(),  # would_install
+            set(),  # already_installed
+            {"invalid-package=="},  # would_fail
+        )
+
+        with pytest.raises(RequirementsNotFound) as exc_info:
+            await async_process_requirements(hass, "test_component", ["invalid-package=="])
+
+        assert exc_info.value.domain == "test_component"
+        assert "invalid-package==" in exc_info.value.requirements
+
+
+async def test_dry_run_mode_disabled_summary(hass: HomeAssistant) -> None:
+    """Test summary when dry-run mode is disabled."""
+    hass.config.dry_run_requirements = False
+
+    manager = _async_get_manager(hass)
+    summary = manager.get_dry_run_summary()
+
+    assert summary == "Dry-run mode is not enabled"
+
+
+async def test_dry_run_mode_logging(hass: HomeAssistant, caplog: pytest.LogCaptureFixture) -> None:
+    """Test dry-run mode produces appropriate logging."""
+    hass.config.dry_run_requirements = True
+    hass.config.skip_pip = False
+
+    with patch("homeassistant.util.package.simulate_package_install") as mock_simulate:
+        mock_simulate.return_value = (
+            {"test-package==1.0.0"},  # would_install
+            {"already-installed==1.0.0"},  # already_installed
+            set(),  # would_fail
+        )
+
+        with caplog.at_level(logging.INFO):
+            await async_process_requirements(hass, "test_component", ["test-package==1.0.0", "already-installed==1.0.0"])
+
+        # Check for dry-run logging messages
+        assert "[DRY RUN] Processing requirements for test_component" in caplog.text
+        assert "[DRY RUN] Component test_component would install packages" in caplog.text
+        assert "[DRY RUN] Component test_component has already installed packages" in caplog.text

@@ -569,6 +569,9 @@ class Config:
         # List of packages to skip when installing requirements on startup
         self.skip_pip_packages: list[str] = []
 
+        # If True, simulate requirement installation without actually installing
+        self.dry_run_requirements: bool = False
+
         # Set of loaded top level components
         # This set is updated by _ComponentSet
         # and should not be modified directly
