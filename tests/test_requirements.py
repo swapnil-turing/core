@@ -657,3 +657,24 @@ async def test_discovery_requirements_dhcp(hass: HomeAssistant) -> None:
 
     assert len(mock_process.mock_calls) == 2  # dhcp does not depend on http
     assert mock_process.mock_calls[0][1][1] == dhcp.requirements
+
+
+
+async def test_async_clear_install_history_resets_state(hass: HomeAssistant) -> None:
+    """Ensure async_clear_install_history clears only the install failure history."""
+    manager = _async_get_manager(hass)
+
+    # Seed state
+    manager.install_failure_history |= {"a==1.0.0", "b==2.0.0"}
+    manager.is_installed_cache |= {"c==3.0.0"}
+
+    # Sanity check preconditions
+    assert manager.install_failure_history
+    assert manager.is_installed_cache
+
+    # Act
+    async_clear_install_history(hass)
+
+    # Assert: failures cleared, other caches untouched
+    assert manager.install_failure_history == set()
+    assert manager.is_installed_cache == {"c==3.0.0"}
