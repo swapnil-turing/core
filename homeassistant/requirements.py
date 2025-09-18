@@ -106,12 +106,16 @@ def _install_with_retry(requirement: str, kwargs: dict[str, Any]) -> bool:
 
 
 def _install_requirements_if_missing(
-    requirements: list[str], kwargs: dict[str, Any]
+    requirements: list[str], kwargs: dict[str, Any], installed_cache: set[str] | None = None
 ) -> tuple[set[str], set[str]]:
     """Install requirements if missing."""
     installed: set[str] = set()
     failures: set[str] = set()
     for req in requirements:
+        # Check if already in cache to avoid repeated pkg_util.is_installed calls
+        if installed_cache and req in installed_cache:
+            installed.add(req)
+            continue
         if pkg_util.is_installed(req) or _install_with_retry(req, kwargs):
             installed.add(req)
             continue
@@ -299,7 +303,7 @@ class RequirementsManager:
         """Install a requirement and save failures."""
         kwargs = pip_kwargs(self.hass.config.config_dir)
         installed, failures = await self.hass.async_add_executor_job(
-            _install_requirements_if_missing, requirements, kwargs
+            _install_requirements_if_missing, requirements, kwargs, self.is_installed_cache
         )
         self.is_installed_cache |= installed
         self.install_failure_history |= failures
