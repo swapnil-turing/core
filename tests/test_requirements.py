@@ -657,3 +657,23 @@ async def test_discovery_requirements_dhcp(hass: HomeAssistant) -> None:
 
     assert len(mock_process.mock_calls) == 2  # dhcp does not depend on http
     assert mock_process.mock_calls[0][1][1] == dhcp.requirements
+
+
+
+async def test_version_pinning_applies_for_integration(hass: HomeAssistant) -> None:
+    """Version pinning rules are applied before install for specific integrations."""
+    hass.config.skip_pip = False
+    with (
+        patch.dict(
+            "homeassistant.requirements.DEFAULT_PINNED_REQUIREMENTS",
+            {"comp": {"hello": "==2.0.0"}},
+            clear=True,
+        ),
+        patch("homeassistant.util.package.is_installed", return_value=False),
+        patch("homeassistant.util.package.install_package", return_value=True) as mock_inst,
+        patch("os.path.dirname", return_value="ha_package_path"),
+    ):
+        await async_process_requirements(hass, "comp", ["hello>=1.0.0"])  # type: ignore[arg-type]
+
+    # Ensure pinned version was used for installation
+    assert mock_inst.call_args.args[0] == "hello==2.0.0"

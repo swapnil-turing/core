@@ -29,6 +29,71 @@ DISCOVERY_INTEGRATIONS: dict[str, Iterable[str]] = {
     "zeroconf": ("zeroconf", "homekit"),
 }
 _LOGGER = logging.getLogger(__name__)
+# Optional integration-specific version pinning to align with HA release cycle
+#
+# Usage:
+# - DEFAULT_PINNED_REQUIREMENTS: applies across all releases unless overridden
+# - PINNED_REQUIREMENTS_PER_RELEASE: overrides per HA short version (MAJOR.MINOR)
+#   Example structure:
+#   PINNED_REQUIREMENTS_PER_RELEASE = {
+#       "2025.10": {
+#           "mqtt": {"paho-mqtt": "==1.6.1"},
+#       }
+#   }
+# By default these maps are empty; populate as needed for specific integrations.
+DEFAULT_PINNED_REQUIREMENTS: dict[str, dict[str, str]] = {}
+PINNED_REQUIREMENTS_PER_RELEASE: dict[str, dict[str, dict[str, str]]] = {}
+
+
+def _current_short_version() -> str:
+    """Return the current Home Assistant short version MAJOR.MINOR as a string."""
+    # Import locally to avoid circular imports at module import time
+    from .const import MAJOR_VERSION, MINOR_VERSION
+
+    return f"{MAJOR_VERSION}.{MINOR_VERSION}"
+
+
+def _apply_version_pinning(domain: str, requirements: list[str]) -> list[str]:
+    """Apply version pinning rules for a given integration domain.
+
+    If a pin is defined for a package used by the integration, replace the
+    specifier set with the pinned one while preserving extras and markers.
+    """
+    short_version = _current_short_version()
+    per_release = PINNED_REQUIREMENTS_PER_RELEASE.get(short_version, {})
+    domain_pins = {**DEFAULT_PINNED_REQUIREMENTS.get(domain, {}), **per_release.get(domain, {})}
+
+    if not domain_pins:
+        return requirements
+
+    pinned_requirements: list[str] = []
+    for req_str in requirements:
+        try:
+            req = Requirement(req_str)
+        except Exception:  # If invalid, leave as-is; handled elsewhere
+            pinned_requirements.append(req_str)
+            continue
+
+        pin_spec = domain_pins.get(req.name)
+        if not pin_spec:
+            pinned_requirements.append(req_str)
+            continue
+
+        # Reconstruct requirement string: name[extras] + pinned spec + ; marker
+        name_and_extras = req.name
+        if req.extras:
+            name_and_extras += "[" + ",".join(sorted(req.extras)) + "]"
+        new_req = name_and_extras + pin_spec
+        if req.marker:
+            new_req += f"; {req.marker}"
+        if new_req != req_str:
+            _LOGGER.debug(
+                "Applying version pin for %s: %s -> %s", domain, req_str, new_req
+            )
+        pinned_requirements.append(new_req)
+
+    return pinned_requirements
+
 
 
 class RequirementsNotFound(HomeAssistantError):
@@ -258,6 +323,9 @@ class RequirementsManager:
                 _LOGGER.warning("Skipping requirement %s. This may cause issues", req)
 
             requirements = [r for r in requirements if r not in skipped_requirements]
+
+        # Apply integration-specific version pinning to align with HA release cycles
+        requirements = _apply_version_pinning(name, requirements)
 
         if not (missing := self._find_missing_requirements(requirements)):
             return
