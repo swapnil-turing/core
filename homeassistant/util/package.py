@@ -166,6 +166,73 @@ def install_package(
     return True
 
 
+def install_packages(
+    packages: list[str],
+    upgrade: bool = True,
+    target: str | None = None,
+    constraints: str | None = None,
+    timeout: int | None = None,
+) -> bool:
+    """Install multiple packages in a single uv pip invocation.
+
+    Returns True if the install command exited successfully.
+    """
+    if not packages:
+        return True
+
+    _LOGGER.info("Attempting bulk install of %s packages", len(packages))
+    env = os.environ.copy()
+    args = [
+        sys.executable,
+        "-m",
+        "uv",
+        "pip",
+        "install",
+        "--quiet",
+        # We need to use unsafe-first-match for custom components
+        "--index-strategy",
+        "unsafe-first-match",
+    ]
+    if timeout:
+        env["HTTP_TIMEOUT"] = str(timeout)
+    if upgrade:
+        args.append("--upgrade")
+    if constraints is not None:
+        args += ["--constraint", constraints]
+    if target:
+        abs_target = os.path.abspath(target)
+        args += ["--target", abs_target]
+    elif (
+        not is_virtual_env()
+        and not (any(var in env for var in _UV_ENV_PYTHON_VARS))
+        and (abs_target := site.getusersitepackages())
+    ):
+        args += ["--python", sys.executable, "--target", abs_target]
+
+    # Append all package specifiers at the end
+    args.extend(packages)
+
+    _LOGGER.debug("Running uv pip command (bulk): args=%s", args)
+    with Popen(
+        args,
+        stdin=PIPE,
+        stdout=PIPE,
+        stderr=PIPE,
+        env=env,
+        close_fds=False,
+    ) as process:
+        _, stderr = process.communicate()
+        if process.returncode != 0:
+            _LOGGER.error(
+                "Unable to install packages %s: %s",
+                packages,
+                stderr.decode("utf-8").lstrip().strip(),
+            )
+            return False
+
+    return True
+
+
 async def async_get_user_site(deps_dir: str) -> str:
     """Return user local library path.
 

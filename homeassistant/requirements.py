@@ -108,14 +108,56 @@ def _install_with_retry(requirement: str, kwargs: dict[str, Any]) -> bool:
 def _install_requirements_if_missing(
     requirements: list[str], kwargs: dict[str, Any]
 ) -> tuple[set[str], set[str]]:
-    """Install requirements if missing."""
+    """Install requirements if missing.
+
+    Optimizes installs by batching missing requirements into a single
+    uv pip invocation to reduce resolver/network overhead.
+    """
     installed: set[str] = set()
     failures: set[str] = set()
+
+    # Fast path: mark already-installed requirements
+    missing: list[str] = []
     for req in requirements:
-        if pkg_util.is_installed(req) or _install_with_retry(req, kwargs):
+        if pkg_util.is_installed(req):
             installed.add(req)
-            continue
-        failures.add(req)
+        else:
+            missing.append(req)
+
+    if not missing:
+        return installed, failures
+
+    # Attempt bulk install of all missing reqs
+    bulk_ok = False
+    for _ in range(MAX_INSTALL_FAILURES):
+        bulk_ok = pkg_util.install_packages(
+            missing,
+            upgrade=True,
+            target=kwargs.get("target"),
+            constraints=kwargs.get("constraints"),
+            timeout=kwargs.get("timeout"),
+        )
+        if bulk_ok:
+            break
+
+    # After bulk attempt, determine per-requirement status
+    remaining_missing: list[str] = []
+    for req in missing:
+        if pkg_util.is_installed(req):
+            installed.add(req)
+        else:
+            remaining_missing.append(req)
+
+    if not remaining_missing:
+        return installed, failures
+
+    # Fallback: try per-requirement installs for any still missing
+    for req in remaining_missing:
+        if _install_with_retry(req, kwargs) and pkg_util.is_installed(req):
+            installed.add(req)
+        else:
+            failures.add(req)
+
     return installed, failures
 
 
