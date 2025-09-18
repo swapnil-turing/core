@@ -119,6 +119,23 @@ def _install_requirements_if_missing(
     return installed, failures
 
 
+def _simulate_requirements_check(
+    requirements: list[str],
+) -> tuple[set[str], set[str]]:
+    """Simulate installation by checking which requirements are already installed.
+
+    Returns a tuple of (installed, missing) without attempting any installs.
+    """
+    installed: set[str] = set()
+    missing: set[str] = set()
+    for req in requirements:
+        if pkg_util.is_installed(req):
+            installed.add(req)
+        else:
+            missing.add(req)
+    return installed, missing
+
+
 class RequirementsManager:
     """Manage requirements."""
 
@@ -258,6 +275,23 @@ class RequirementsManager:
                 _LOGGER.warning("Skipping requirement %s. This may cause issues", req)
 
             requirements = [r for r in requirements if r not in skipped_requirements]
+
+        # Dry-run mode: only report missing requirements without installing
+        if getattr(self.hass.config, "requirements_dry_run", False):
+            installed, failures = await self.hass.async_add_executor_job(
+                _simulate_requirements_check, requirements
+            )
+            # Update caches to reflect what we learned
+            self.is_installed_cache |= installed
+            self.install_failure_history |= failures
+            if failures:
+                _LOGGER.warning(
+                    "Dry-run: requirements missing for %s: %s (no installation attempted)",
+                    name,
+                    sorted(failures),
+                )
+                raise RequirementsNotFound(name, list(failures))
+            return
 
         if not (missing := self._find_missing_requirements(requirements)):
             return

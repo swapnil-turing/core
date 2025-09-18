@@ -118,6 +118,14 @@ def get_arguments() -> argparse.Namespace:
         default=[],
         help="Skip pip install of specific packages on startup",
     )
+    skip_pip_group.add_argument(
+        "--dry-run-requirements",
+        action="store_true",
+        help=(
+            "Simulate installing required Python packages and report missing ones "
+            "without actually installing them"
+        ),
+    )
 
     parser.add_argument(
         "-v", "--verbose", action="store_true", help="Enable verbose logging to file."
@@ -204,6 +212,7 @@ def main() -> int:
             skip_pip=args.skip_pip,
             skip_pip_packages=args.skip_pip_packages,
             recovery_mode=args.recovery_mode,
+            requirements_dry_run=args.dry_run_requirements,
             debug=args.debug,
             open_ui=args.open_ui,
             safe_mode=safe_mode,

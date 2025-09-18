@@ -297,6 +297,8 @@ async def async_setup_hass(
         hass.config.safe_mode = runtime_config.safe_mode
         hass.config.skip_pip = runtime_config.skip_pip
         hass.config.skip_pip_packages = runtime_config.skip_pip_packages
+        # Simulate requirement installation and only report missing packages
+        hass.config.requirements_dry_run = runtime_config.requirements_dry_run
 
         return hass
 
@@ -305,6 +307,11 @@ async def async_setup_hass(
     if runtime_config.skip_pip or runtime_config.skip_pip_packages:
         _LOGGER.warning(
             "Skipping pip installation of required modules. This may cause issues"
+        )
+
+    if runtime_config.requirements_dry_run:
+        _LOGGER.warning(
+            "Dry-run mode enabled: missing Python packages will be reported but not installed"
         )
 
     if not await conf_util.async_ensure_config_exists(hass):
@@ -372,6 +379,9 @@ async def async_setup_hass(
             hass.config.debug = old_config.debug
             hass.config.skip_pip = old_config.skip_pip
             hass.config.skip_pip_packages = old_config.skip_pip_packages
+            hass.config.requirements_dry_run = getattr(
+                old_config, "requirements_dry_run", False
+            )
             hass.config.internal_url = old_config.internal_url
             hass.config.external_url = old_config.external_url
             # Setup loader cache after the config dir has been set

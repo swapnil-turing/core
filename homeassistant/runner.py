@@ -159,6 +159,8 @@ class RuntimeConfig:
     skip_pip: bool = False
     skip_pip_packages: list[str] = dataclasses.field(default_factory=list)
     recovery_mode: bool = False
+    requirements_dry_run: bool = False
+
 
     verbose: bool = False
 

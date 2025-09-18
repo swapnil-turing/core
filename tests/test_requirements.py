@@ -657,3 +657,34 @@ async def test_discovery_requirements_dhcp(hass: HomeAssistant) -> None:
 
     assert len(mock_process.mock_calls) == 2  # dhcp does not depend on http
     assert mock_process.mock_calls[0][1][1] == dhcp.requirements
+
+
+
+async def test_dry_run_reports_missing_and_skips_install(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Dry-run should report missing packages and not attempt installation."""
+    hass.config.requirements_dry_run = True
+    with (
+        patch("homeassistant.util.package.is_installed", return_value=False),
+        patch("homeassistant.util.package.install_package") as mock_install,
+        pytest.raises(RequirementsNotFound),
+        caplog.at_level(logging.WARNING),
+    ):
+        await async_process_requirements(hass, "comp", ["missing_pkg==1.2.3"])
+    # No installation attempted
+    assert len(mock_install.mock_calls) == 0
+    # Warning logged
+    assert "Dry-run: requirements missing for comp" in caplog.text
+
+
+async def test_dry_run_all_installed_no_raise_and_no_install(hass: HomeAssistant) -> None:
+    """Dry-run should not raise when all requirements are already installed."""
+    hass.config.requirements_dry_run = True
+    with (
+        patch("homeassistant.util.package.is_installed", return_value=True),
+        patch("homeassistant.util.package.install_package") as mock_install,
+    ):
+        await async_process_requirements(hass, "comp", ["present_pkg==1.0.0"])
+    # No installation attempted in dry-run
+    assert len(mock_install.mock_calls) == 0
