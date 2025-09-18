@@ -1,34 +1,32 @@
-"""Module to handle installing requirements."""
+"""Requirements manager for Home Assistant."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
 import contextlib
 import logging
-import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from packaging.requirements import Requirement
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import singleton
+from homeassistant.loader import Integration, IntegrationNotFound, async_get_integration
 
-from .core import HomeAssistant, callback
-from .exceptions import HomeAssistantError
-from .helpers import singleton
-from .loader import Integration, IntegrationNotFound, async_get_integration
-from .util import package as pkg_util
+from .dependency_resolver import DependencyResolver
+from .installation_executor import InstallationExecutor
 
-# The default is too low when the internet connection is satellite or high latency
-PIP_TIMEOUT = 60
-MAX_INSTALL_FAILURES = 3
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+_LOGGER = logging.getLogger(__name__)
+
 DATA_REQUIREMENTS_MANAGER = "requirements_manager"
-CONSTRAINT_FILE = "package_constraints.txt"
 DISCOVERY_INTEGRATIONS: dict[str, Iterable[str]] = {
     "dhcp": ("dhcp",),
     "mqtt": ("mqtt",),
     "ssdp": ("ssdp",),
     "zeroconf": ("zeroconf", "homekit"),
 }
-_LOGGER = logging.getLogger(__name__)
 
 
 class RequirementsNotFound(HomeAssistantError):
@@ -41,96 +39,24 @@ class RequirementsNotFound(HomeAssistantError):
         self.requirements = requirements
 
 
-async def async_get_integration_with_requirements(
-    hass: HomeAssistant, domain: str
-) -> Integration:
-    """Get an integration with all requirements installed, including the dependencies.
-
-    This can raise IntegrationNotFound if manifest or integration
-    is invalid, RequirementNotFound if there was some type of
-    failure to install requirements.
-    """
-    manager = _async_get_manager(hass)
-    return await manager.async_get_integration_with_requirements(domain)
-
-
-async def async_process_requirements(
-    hass: HomeAssistant, name: str, requirements: list[str]
-) -> None:
-    """Install the requirements for a component or platform.
-
-    This method is a coroutine. It will raise RequirementsNotFound
-    if an requirement can't be satisfied.
-    """
-    await _async_get_manager(hass).async_process_requirements(name, requirements)
-
-
-async def async_load_installed_versions(
-    hass: HomeAssistant, requirements: set[str]
-) -> None:
-    """Load the installed version of requirements."""
-    await _async_get_manager(hass).async_load_installed_versions(requirements)
-
-
 @callback
 @singleton.singleton(DATA_REQUIREMENTS_MANAGER)
-def _async_get_manager(hass: HomeAssistant) -> RequirementsManager:
+def async_get_manager(hass: HomeAssistant) -> RequirementsManager:
     """Get the requirements manager."""
     return RequirementsManager(hass)
 
 
-@callback
-def async_clear_install_history(hass: HomeAssistant) -> None:
-    """Forget the install history."""
-    _async_get_manager(hass).install_failure_history.clear()
-
-
-def pip_kwargs(config_dir: str | None) -> dict[str, Any]:
-    """Return keyword arguments for PIP install."""
-    is_docker = pkg_util.is_docker_env()
-    kwargs = {
-        "constraints": os.path.join(os.path.dirname(__file__), CONSTRAINT_FILE),
-        "timeout": PIP_TIMEOUT,
-    }
-    if not (config_dir is None or pkg_util.is_virtual_env()) and not is_docker:
-        kwargs["target"] = os.path.join(config_dir, "deps")
-    return kwargs
-
-
-def _install_with_retry(requirement: str, kwargs: dict[str, Any]) -> bool:
-    """Try to install a package up to MAX_INSTALL_FAILURES times."""
-    for _ in range(MAX_INSTALL_FAILURES):
-        if pkg_util.install_package(requirement, **kwargs):
-            return True
-    return False
-
-
-def _install_requirements_if_missing(
-    requirements: list[str], kwargs: dict[str, Any]
-) -> tuple[set[str], set[str]]:
-    """Install requirements if missing."""
-    installed: set[str] = set()
-    failures: set[str] = set()
-    for req in requirements:
-        if pkg_util.is_installed(req) or _install_with_retry(req, kwargs):
-            installed.add(req)
-            continue
-        failures.add(req)
-    return installed, failures
-
-
 class RequirementsManager:
-    """Manage requirements."""
+    """Manage requirements with separated concerns."""
 
     def __init__(self, hass: HomeAssistant) -> None:
         """Init the requirements manager."""
         self.hass = hass
-        self.pip_lock = asyncio.Lock()
+        self.dependency_resolver = DependencyResolver(hass)
+        self.installation_executor = InstallationExecutor(hass)
         self.integrations_with_reqs: dict[
             str, Integration | asyncio.Future[Integration]
         ] = {}
-        self.install_failure_history: set[str] = set()
-        self.is_installed_cache: set[str] = set()
 
     async def async_get_integration_with_requirements(
         self, domain: str, done: set[str] | None = None
@@ -247,6 +173,8 @@ class RequirementsManager:
         This method is a coroutine. It will raise RequirementsNotFound
         if an requirement can't be satisfied.
         """
+        from packaging.requirements import Requirement
+
         if self.hass.config.skip_pip_packages:
             skipped_requirements = {
                 req
@@ -259,29 +187,10 @@ class RequirementsManager:
 
             requirements = [r for r in requirements if r not in skipped_requirements]
 
-        if not (missing := self._find_missing_requirements(requirements)):
-            return
-        self._raise_for_failed_requirements(name, missing)
-
-        async with self.pip_lock:
-            # Recalculate missing again now that we have the lock
-            if missing := self._find_missing_requirements(requirements):
-                await self._async_process_requirements(name, missing)
-
-    def _find_missing_requirements(self, requirements: list[str]) -> list[str]:
-        """Find requirements that are missing in the cache."""
-        return [req for req in requirements if req not in self.is_installed_cache]
-
-    def _raise_for_failed_requirements(
-        self, integration: str, missing: list[str]
-    ) -> None:
-        """Raise for failed installing integration requirements.
-
-        Raise RequirementsNotFound so we do not keep trying requirements
-        that have already failed.
-        """
-        for req in missing:
-            if req in self.install_failure_history:
+        # Check for previously failed requirements
+        failed_requirements = self.dependency_resolver.check_requirements_failed(requirements)
+        if failed_requirements:
+            for req in failed_requirements:
                 _LOGGER.info(
                     (
                         "Multiple attempts to install %s failed, install will be"
@@ -289,31 +198,28 @@ class RequirementsManager:
                     ),
                     req,
                 )
-                raise RequirementsNotFound(integration, [req])
+            raise RequirementsNotFound(name, failed_requirements)
 
-    async def _async_process_requirements(
-        self,
-        name: str,
-        requirements: list[str],
-    ) -> None:
-        """Install a requirement and save failures."""
-        kwargs = pip_kwargs(self.hass.config.config_dir)
-        installed, failures = await self.hass.async_add_executor_job(
-            _install_requirements_if_missing, requirements, kwargs
-        )
-        self.is_installed_cache |= installed
-        self.install_failure_history |= failures
+        # Find missing requirements
+        if not (missing := self.dependency_resolver.find_missing_requirements(requirements)):
+            return
+
+        # Install missing requirements
+        installed, failures = await self.installation_executor.install_requirements(name, missing)
+        
+        # Update caches
+        self.dependency_resolver.mark_requirements_installed(installed)
+        self.dependency_resolver.mark_requirements_failed(failures)
+        
         if failures:
             raise RequirementsNotFound(name, list(failures))
 
     async def async_load_installed_versions(
-        self,
-        requirements: set[str],
+        self, requirements: set[str]
     ) -> None:
         """Load the installed version of requirements."""
-        if not (requirements_to_check := requirements - self.is_installed_cache):
-            return
+        await self.dependency_resolver.load_installed_versions(requirements)
 
-        self.is_installed_cache |= await self.hass.async_add_executor_job(
-            pkg_util.get_installed_versions, requirements_to_check
-        )
+    def clear_install_history(self) -> None:
+        """Forget the install history."""
+        self.dependency_resolver.clear_failure_history()
