@@ -446,6 +446,18 @@ def validate_requirements(integration: Integration) -> None:
     if integration.disabled:
         return
 
+    # Check integration-specific version rules
+    from homeassistant.requirements import IntegrationVersionRules
+    version_rules = IntegrationVersionRules()
+    is_valid, errors = version_rules.validate_integration_requirements(
+        integration.domain, list(integration_requirements)
+    )
+
+    if not is_valid:
+        for error in errors:
+            integration.add_error("requirements", error)
+        return
+
     install_ok = install_requirements(integration, integration_requirements)
 
     if not install_ok:

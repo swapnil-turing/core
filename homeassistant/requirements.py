@@ -8,8 +8,11 @@ import contextlib
 import logging
 import os
 from typing import Any
+from dataclasses import dataclass
+from enum import Enum
 
 from packaging.requirements import Requirement
+from packaging.version import Version, parse as parse_version
 
 from .core import HomeAssistant, callback
 from .exceptions import HomeAssistantError
@@ -29,6 +32,185 @@ DISCOVERY_INTEGRATIONS: dict[str, Iterable[str]] = {
     "zeroconf": ("zeroconf", "homekit"),
 }
 _LOGGER = logging.getLogger(__name__)
+
+
+class VersionRuleType(Enum):
+    """Types of version pinning rules."""
+
+    EXACT = "exact"  # Must use exact version
+    MINIMUM = "minimum"  # Must use at least this version
+    MAXIMUM = "maximum"  # Must not exceed this version
+    RANGE = "range"  # Must be within version range
+    COMPATIBLE = "compatible"  # Must be compatible with HA version
+
+
+@dataclass
+class IntegrationVersionRule:
+    """Represents a version pinning rule for an integration."""
+
+    package: str
+    rule_type: VersionRuleType
+    version: str | None = None
+    min_version: str | None = None
+    max_version: str | None = None
+    ha_version_compatibility: str | None = None  # e.g., "2024.1.x", "2024.x.x"
+    reason: str | None = None
+
+
+class IntegrationVersionRules:
+    """Manages version pinning rules for integrations."""
+
+    def __init__(self) -> None:
+        """Initialize the version rules manager."""
+        self._rules: dict[str, dict[str, IntegrationVersionRule]] = {}
+        self._load_default_rules()
+
+    def _load_default_rules(self) -> None:
+        """Load default version pinning rules."""
+        try:
+            from .integration_version_rules import load_integration_version_rules
+            self._rules = load_integration_version_rules()
+            _LOGGER.info("Loaded %d integration version rule sets", len(self._rules))
+        except Exception as e:
+            _LOGGER.error("Failed to load integration version rules: %s", e)
+            # Fallback to minimal rules
+            self._rules = {
+                "homeassistant": {
+                    "aiohttp": IntegrationVersionRule(
+                        package="aiohttp",
+                        rule_type=VersionRuleType.COMPATIBLE,
+                        ha_version_compatibility="2024.x.x",
+                        reason="Core HTTP library compatibility"
+                    ),
+                }
+            }
+
+    def get_rules_for_integration(self, domain: str) -> dict[str, IntegrationVersionRule]:
+        """Get version rules for a specific integration."""
+        return self._rules.get(domain, {})
+
+    def get_rule(self, domain: str, package: str) -> IntegrationVersionRule | None:
+        """Get a specific version rule for an integration and package."""
+        return self._rules.get(domain, {}).get(package)
+
+    def add_rule(self, domain: str, rule: IntegrationVersionRule) -> None:
+        """Add a version rule for an integration."""
+        if domain not in self._rules:
+            self._rules[domain] = {}
+        self._rules[domain][rule.package] = rule
+
+    def validate_requirement(
+        self,
+        domain: str,
+        requirement: str,
+        ha_version: str | None = None
+    ) -> tuple[bool, str | None]:
+        """
+        Validate a requirement against version rules.
+
+        Returns tuple of (is_valid, error_message).
+        """
+        try:
+            req = Requirement(requirement)
+            package_name = req.name
+            spec = req.specifier
+
+            rule = self.get_rule(domain, package_name)
+            if not rule:
+                return True, None
+
+            # Get HA version if not provided
+            if ha_version is None:
+                from . import const
+                ha_version = const.__version__
+
+            current_ha_version = parse_version(ha_version)
+
+            # Check rule based on type
+            if rule.rule_type == VersionRuleType.EXACT:
+                if not spec or not any(str(spec).startswith(f"=={rule.version}") for spec in spec):
+                    return False, f"Package {package_name} must be exactly version {rule.version}"
+
+            elif rule.rule_type == VersionRuleType.MINIMUM:
+                if rule.min_version:
+                    min_ver = parse_version(rule.min_version)
+                    # Check if any version in spec meets minimum
+                    if spec:
+                        for version_spec in spec:
+                            if version_spec.operator in (">=", "==", "~="):
+                                spec_version = parse_version(version_spec.version)
+                                if spec_version >= min_ver:
+                                    break
+                        else:
+                            return False, f"Package {package_name} must be at least version {rule.min_version}"
+                    else:
+                        return False, f"Package {package_name} must be at least version {rule.min_version}"
+
+            elif rule.rule_type == VersionRuleType.MAXIMUM:
+                if rule.max_version:
+                    max_ver = parse_version(rule.max_version)
+                    # Check if any version in spec exceeds maximum
+                    if spec:
+                        for version_spec in spec:
+                            if version_spec.operator in (">=", "==", "~=", ">"):
+                                spec_version = parse_version(version_spec.version)
+                                if spec_version > max_ver:
+                                    return False, f"Package {package_name} must not exceed version {rule.max_version}"
+
+            elif rule.rule_type == VersionRuleType.RANGE:
+                if rule.min_version and rule.max_version:
+                    min_ver = parse_version(rule.min_version)
+                    max_ver = parse_version(rule.max_version)
+                    # Check if version falls within range
+                    if spec:
+                        for version_spec in spec:
+                            if version_spec.operator in (">=", "==", "~="):
+                                spec_version = parse_version(version_spec.version)
+                                if not (min_ver <= spec_version <= max_ver):
+                                    return False, f"Package {package_name} must be between versions {rule.min_version} and {rule.max_version}"
+
+            elif rule.rule_type == VersionRuleType.COMPATIBLE:
+                if rule.ha_version_compatibility:
+                    # Parse HA version compatibility pattern
+                    compat_pattern = rule.ha_version_compatibility.replace("x", "0")
+                    compat_version = parse_version(compat_pattern)
+
+                    # For compatible versions, we generally want to avoid major version jumps
+                    # that might break compatibility with the current HA release cycle
+                    if spec:
+                        for version_spec in spec:
+                            if version_spec.operator in (">=", "==", "~="):
+                                spec_version = parse_version(version_spec.version)
+                                # Allow minor/patch updates but be cautious about major versions
+                                if (spec_version.major > current_ha_version.major + 1 or
+                                    spec_version.major < current_ha_version.major):
+                                    return False, f"Package {package_name} version {spec_version} may not be compatible with HA {ha_version}"
+
+            return True, None
+
+        except Exception as e:
+            _LOGGER.error("Error validating requirement %s: %s", requirement, e)
+            return False, f"Error validating requirement: {e}"
+
+    def validate_integration_requirements(
+        self,
+        domain: str,
+        requirements: list[str],
+        ha_version: str | None = None
+    ) -> tuple[bool, list[str]]:
+        """
+        Validate all requirements for an integration.
+
+        Returns tuple of (all_valid, list_of_errors).
+        """
+        errors = []
+
+        for requirement in requirements:
+            is_valid, error_msg = self.validate_requirement(domain, requirement, ha_version)
+            if not is_valid:
+                errors.append(error_msg)
+
+        return len(errors) == 0, errors
 
 
 class RequirementsNotFound(HomeAssistantError):
@@ -131,6 +313,7 @@ class RequirementsManager:
         ] = {}
         self.install_failure_history: set[str] = set()
         self.is_installed_cache: set[str] = set()
+        self.version_rules = IntegrationVersionRules()
 
     async def async_get_integration_with_requirements(
         self, domain: str, done: set[str] | None = None
@@ -247,6 +430,13 @@ class RequirementsManager:
         This method is a coroutine. It will raise RequirementsNotFound
         if an requirement can't be satisfied.
         """
+        # Validate requirements against version rules first
+        is_valid, errors = self.version_rules.validate_integration_requirements(name, requirements)
+        if not is_valid:
+            error_msg = f"Version rule violations for {name}: {'; '.join(errors)}"
+            _LOGGER.error(error_msg)
+            raise RequirementsNotFound(name, requirements)
+
         if self.hass.config.skip_pip_packages:
             skipped_requirements = {
                 req
@@ -317,3 +507,22 @@ class RequirementsManager:
         self.is_installed_cache |= await self.hass.async_add_executor_job(
             pkg_util.get_installed_versions, requirements_to_check
         )
+
+    def add_version_rule(self, domain: str, rule: IntegrationVersionRule) -> None:
+        """Add a version rule for an integration."""
+        self.version_rules.add_rule(domain, rule)
+        _LOGGER.info("Added version rule for %s: %s", domain, rule.package)
+
+    def get_version_rules(self, domain: str) -> dict[str, IntegrationVersionRule]:
+        """Get version rules for an integration."""
+        return self.version_rules.get_rules_for_integration(domain)
+
+    def validate_integration_requirements_preview(
+        self, domain: str, requirements: list[str]
+    ) -> tuple[bool, list[str]]:
+        """
+        Preview validation of integration requirements without installing.
+
+        Returns tuple of (is_valid, list_of_errors).
+        """
+        return self.version_rules.validate_integration_requirements(domain, requirements)
