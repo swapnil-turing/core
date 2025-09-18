@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterable
 import contextlib
+import importlib
 import logging
 import os
 from typing import Any
@@ -117,6 +118,49 @@ def _install_requirements_if_missing(
             continue
         failures.add(req)
     return installed, failures
+
+
+def _verify_requirements_importable(requirements: list[str]) -> tuple[set[str], set[str]]:
+    """Verify that installed requirements can actually be imported.
+
+    Returns tuple of (importable_requirements, import_failures).
+    This handles cases where pip install succeeds but import fails due to
+    environment conflicts, missing dependencies, or other runtime issues.
+    """
+    importable: set[str] = set()
+    import_failures: set[str] = set()
+
+    for req_str in requirements:
+        try:
+            req = Requirement(req_str)
+            package_name = req.name
+
+            # Try to import the package to verify it can be loaded
+            try:
+                importlib.import_module(package_name)
+                importable.add(req_str)
+                _LOGGER.debug("Successfully verified import of %s", package_name)
+            except ImportError as import_err:
+                _LOGGER.error(
+                    "Package %s is installed but cannot be imported: %s. "
+                    "This may indicate environment conflicts or missing dependencies.",
+                    package_name,
+                    import_err
+                )
+                import_failures.add(req_str)
+            except Exception as verify_err:
+                _LOGGER.error(
+                    "Unexpected error verifying import of %s: %s",
+                    package_name,
+                    verify_err
+                )
+                import_failures.add(req_str)
+
+        except Exception as err:
+            _LOGGER.error("Failed to parse requirement %s: %s", req_str, err)
+            import_failures.add(req_str)
+
+    return importable, import_failures
 
 
 class RequirementsManager:
@@ -298,13 +342,28 @@ class RequirementsManager:
     ) -> None:
         """Install a requirement and save failures."""
         kwargs = pip_kwargs(self.hass.config.config_dir)
-        installed, failures = await self.hass.async_add_executor_job(
+        installed, install_failures = await self.hass.async_add_executor_job(
             _install_requirements_if_missing, requirements, kwargs
         )
-        self.is_installed_cache |= installed
-        self.install_failure_history |= failures
-        if failures:
-            raise RequirementsNotFound(name, list(failures))
+
+        # Verify that installed requirements can actually be imported
+        # This catches cases where pip install succeeds but import fails due to
+        # environment conflicts, missing dependencies, or other runtime issues
+        if installed:
+            importable, import_failures = await self.hass.async_add_executor_job(
+                _verify_requirements_importable, list(installed)
+            )
+            # Update cache with requirements that are both installed and importable
+            self.is_installed_cache |= importable
+            # Add import failures to the failure history
+            self.install_failure_history |= import_failures
+            # Combine installation and import failures
+            total_failures = install_failures | import_failures
+        else:
+            total_failures = install_failures
+
+        if total_failures:
+            raise RequirementsNotFound(name, list(total_failures))
 
     async def async_load_installed_versions(
         self,
