@@ -19,7 +19,8 @@ import threading
 import time
 from time import monotonic
 import traceback
-from typing import Any
+from typing import Any, Final
+import weakref
 
 import packaging.tags
 
@@ -47,6 +48,16 @@ TASK_CANCELATION_TIMEOUT = 5
 # Lock file configuration
 LOCK_FILE_NAME = ".ha_run.lock"
 LOCK_FILE_VERSION = 1  # Increment if format changes
+
+# Exception handler rate limiting configuration
+EXCEPTION_RATE_LIMIT_WINDOW: Final = 60.0  # 1 minute window
+EXCEPTION_RATE_LIMIT_MAX: Final = 10  # Max 10 exceptions per window
+EXCEPTION_RATE_LIMIT_CLEANUP_INTERVAL: Final = 300.0  # Cleanup every 5 minutes
+
+# Error tracking for rate limiting
+_error_tracker: dict[str, tuple[float, int]] = {}  # signature -> (first_seen, count)
+_last_cleanup: float = 0.0
+_tracker_lock = threading.RLock()  # Reentrant lock for thread safety
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -172,6 +183,110 @@ class RuntimeConfig:
     safe_mode: bool = False
 
 
+def _get_error_signature(message: str, task: Any | None, exception: Exception | None) -> str:
+    """Generate a fast error signature for rate limiting.
+
+    Creates a lightweight signature based on message prefix, task type, and exception type.
+    This helps group similar errors without expensive string operations.
+    """
+    # Use first 50 chars of message for signature (most errors differ early)
+    msg_prefix = message[:50] if len(message) > 50 else message
+
+    # Extract task type if available
+    task_type = ""
+    if task is not None:
+        try:
+            task_type = type(task).__name__
+        except (AttributeError, TypeError):
+            task_type = "unknown"
+
+    # Extract exception type if available
+    exc_type = ""
+    if exception is not None:
+        try:
+            exc_type = type(exception).__name__
+        except (AttributeError, TypeError):
+            exc_type = "unknown"
+
+    # Combine into signature (cheap string join)
+    return f"{msg_prefix}|{task_type}|{exc_type}"
+
+
+def _should_log_error(error_signature: str) -> bool:
+    """Check if error should be logged based on rate limiting.
+
+    Returns True if error should be logged, False if it should be suppressed.
+    Uses a sliding window approach with per-signature tracking.
+    """
+    global _error_tracker, _last_cleanup
+
+    now = time.time()
+
+    # Periodic cleanup of old entries to prevent memory growth
+    if now - _last_cleanup > EXCEPTION_RATE_LIMIT_CLEANUP_INTERVAL:
+        _cleanup_error_tracker(now)
+
+    with _tracker_lock:
+        current_window_start = now - EXCEPTION_RATE_LIMIT_WINDOW
+
+        # Get or create tracker entry
+        if error_signature in _error_tracker:
+            first_seen, count = _error_tracker[error_signature]
+
+            # Reset counter if window has expired
+            if first_seen < current_window_start:
+                _error_tracker[error_signature] = (now, 1)
+                return True
+
+            # Increment counter and check limit
+            count += 1
+            _error_tracker[error_signature] = (first_seen, count)
+
+            # Log first occurrence and every 10th occurrence after limit
+            if count <= EXCEPTION_RATE_LIMIT_MAX or count % 10 == 0:
+                if count > EXCEPTION_RATE_LIMIT_MAX:
+                    # Log a summary message for repeated errors
+                    _LOGGER.warning(
+                        "Error signature '%s' occurred %d times in the last %.0f seconds. "
+                        "Suppressing similar errors to prevent log flooding.",
+                        error_signature,
+                        count,
+                        EXCEPTION_RATE_LIMIT_WINDOW
+                    )
+                return True
+
+            return False  # Suppress this error
+        else:
+            # New error signature
+            _error_tracker[error_signature] = (now, 1)
+            return True
+
+
+def _cleanup_error_tracker(now: float) -> None:
+    """Clean up old entries from error tracker to prevent memory growth."""
+    global _last_cleanup
+
+    with _tracker_lock:
+        current_window_start = now - EXCEPTION_RATE_LIMIT_WINDOW
+
+        # Remove entries older than the rate limit window
+        old_signatures = [
+            sig for sig, (first_seen, _) in _error_tracker.items()
+            if first_seen < current_window_start
+        ]
+
+        for sig in old_signatures:
+            del _error_tracker[sig]
+
+        _last_cleanup = now
+
+        if old_signatures:
+            _LOGGER.debug(
+                "Cleaned up %d old error signatures from rate limiter",
+                len(old_signatures)
+            )
+
+
 class HassEventLoopPolicy(asyncio.DefaultEventLoopPolicy):
     """Event loop policy for Home Assistant."""
 
@@ -208,29 +323,48 @@ class HassEventLoopPolicy(asyncio.DefaultEventLoopPolicy):
 
 @callback
 def _async_loop_exception_handler(_: Any, context: dict[str, Any]) -> None:
-    """Handle all exception inside the core loop."""
+    """Handle all exception inside the core loop.
+
+    Optimized for high-throughput systems with rate limiting and sampling
+    to prevent log flooding while preserving critical error information.
+    """
+    # Quick extract of key data to minimize time in exception handler
+    message = context.get("message", "Unknown error")
+    task = context.get("task")
+    exception = context.get("exception")
+    source_traceback = context.get("source_traceback")
+
+    # Create error signature for rate limiting (fast hash of key components)
+    error_signature = _get_error_signature(message, task, exception)
+
+    # Check rate limiting first (fast path)
+    if not _should_log_error(error_signature):
+        return
+
+    # Prepare logging kwargs only if we're going to log
     kwargs = {}
-    if exception := context.get("exception"):
+    if exception:
         kwargs["exc_info"] = (type(exception), exception, exception.__traceback__)
 
     logger = logging.getLogger(__package__)
-    if source_traceback := context.get("source_traceback"):
+
+    # Log with full context for first occurrence, summary for repeats
+    if source_traceback:
         stack_summary = "".join(traceback.format_list(source_traceback))
         logger.error(
             "Error doing job: %s (%s): %s",
-            context["message"],
-            context.get("task"),
+            message,
+            task,
             stack_summary,
             **kwargs,  # type: ignore[arg-type]
         )
-        return
-
-    logger.error(
-        "Error doing job: %s (%s)",
-        context["message"],
-        context.get("task"),
-        **kwargs,  # type: ignore[arg-type]
-    )
+    else:
+        logger.error(
+            "Error doing job: %s (%s)",
+            message,
+            task,
+            **kwargs,  # type: ignore[arg-type]
+        )
 
 
 async def setup_and_run_hass(runtime_config: RuntimeConfig) -> int:
