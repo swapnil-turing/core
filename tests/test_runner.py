@@ -434,3 +434,122 @@ def test_ensure_single_execution_sequential_runs(tmp_path: Path) -> None:
 
     # Lock file should still exist after second run (not unlinked)
     assert lock_file_path.exists()
+
+
+def test_ensure_single_execution_concurrent_instances(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Test that multiple concurrent instances are properly prevented."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # First instance successfully acquires the lock
+    with runner.ensure_single_execution(config_dir) as first_lock:
+        assert first_lock.exit_code is None
+        assert lock_file_path.exists()
+
+        # Try to start a second instance concurrently (should be blocked)
+        with runner.ensure_single_execution(config_dir) as second_lock:
+            assert second_lock.exit_code == 1
+            # Second instance should be blocked
+
+        # Verify error output from second instance
+        captured = capfd.readouterr()
+        assert "Another Home Assistant instance is already running!" in captured.err
+        assert f"Config directory: {config_dir}" in captured.err
+
+    # After first instance releases lock, a new instance should be able to start
+    with runner.ensure_single_execution(config_dir) as third_lock:
+        assert third_lock.exit_code is None
+        assert lock_file_path.exists()
+
+
+def test_ensure_single_execution_simultaneous_attempts(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Test multiple simultaneous attempts to start instances."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # Use threading to simulate multiple processes trying to start simultaneously
+    import threading
+    import queue
+
+    results = queue.Queue()
+    threads = []
+
+    def attempt_start_instance(instance_id: int) -> None:
+        """Attempt to start a Home Assistant instance."""
+        try:
+            with runner.ensure_single_execution(config_dir) as lock:
+                results.put((instance_id, lock.exit_code))
+                if lock.exit_code is None:
+                    # Hold the lock briefly to simulate startup
+                    time.sleep(0.1)
+        except Exception as e:
+            results.put((instance_id, f"exception: {e}"))
+
+    # Create multiple threads attempting to start instances simultaneously
+    for i in range(5):
+        thread = threading.Thread(target=attempt_start_instance, args=(i,))
+        threads.append(thread)
+
+    # Start all threads at nearly the same time
+    for thread in threads:
+        thread.start()
+
+    # Wait for all threads to complete
+    for thread in threads:
+        thread.join()
+
+    # Collect results
+    exit_codes = []
+    while not results.empty():
+        instance_id, exit_code = results.get()
+        exit_codes.append((instance_id, exit_code))
+
+    # Exactly one instance should succeed (exit_code is None)
+    successful_instances = [item for item in exit_codes if item[1] is None]
+    blocked_instances = [item for item in exit_codes if item[1] == 1]
+
+    assert len(successful_instances) == 1, f"Expected exactly 1 successful instance, got {len(successful_instances)}"
+    assert len(blocked_instances) == 4, f"Expected 4 blocked instances, got {len(blocked_instances)}"
+
+    # Verify error output shows blocked instances
+    captured = capfd.readouterr()
+    assert "Another Home Assistant instance is already running!" in captured.err
+
+
+def test_ensure_single_execution_process_isolation(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Test that lock mechanism works across different processes (simulated)."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # Simulate first process holding the lock
+    first_process_pid = 12345
+    with open(lock_file_path, "w+", encoding="utf-8") as lock_file:
+        # Acquire exclusive lock to simulate running process
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # Write process info for first instance
+        instance_info = {
+            "pid": first_process_pid,
+            "version": runner.LOCK_FILE_VERSION,
+            "ha_version": __version__,
+            "start_ts": time.time() - 300,  # Started 5 minutes ago
+        }
+        json.dump(instance_info, lock_file)
+        lock_file.flush()
+
+        # Try to start second instance (should be blocked)
+        with runner.ensure_single_execution(config_dir) as second_lock:
+            assert second_lock.exit_code == 1
+
+        captured = capfd.readouterr()
+        assert "Another Home Assistant instance is already running!" in captured.err
+        assert f"PID: {first_process_pid}" in captured.err
+        assert f"Version: {__version__}" in captured.err
+        assert "Started: " in captured.err
+        assert f"Config directory: {config_dir}" in captured.err
