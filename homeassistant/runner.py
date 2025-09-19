@@ -11,6 +11,7 @@ import fcntl
 from io import TextIOWrapper
 import json
 import logging
+import errno
 import os
 from pathlib import Path
 import subprocess
@@ -77,33 +78,43 @@ def _write_lock_info(lock_file: TextIOWrapper) -> None:
     lock_file.flush()
 
 
-def _report_existing_instance(lock_file_path: Path, config_dir: str) -> None:
+def _report_existing_instance(
+    lock_file_path: Path, config_dir: str, open_file: TextIOWrapper | None = None
+) -> None:
     """Report that another instance is already running.
 
     Attempts to read the lock file to provide details about the running instance.
+
+    If ``open_file`` is provided, it will be used instead of reopening the file.
+    This avoids extra I/O when a large number of concurrent processes contend
+    for the lock.
     """
     error_msg: list[str] = []
     error_msg.append("Error: Another Home Assistant instance is already running!")
 
     # Try to read information about the existing instance
     try:
-        with open(lock_file_path, encoding="utf-8") as f:
-            if content := f.read().strip():
-                existing_info = json.loads(content)
-                start_dt = datetime.fromtimestamp(existing_info["start_ts"])
-                # Format with timezone abbreviation if available, otherwise add local time indicator
-                if tz_abbr := start_dt.strftime("%Z"):
-                    start_time = start_dt.strftime(f"%Y-%m-%d %H:%M:%S {tz_abbr}")
-                else:
-                    start_time = (
-                        start_dt.strftime("%Y-%m-%d %H:%M:%S") + " (local time)"
-                    )
+        if open_file is not None:
+            open_file.seek(0)
+            content = open_file.read().strip()
+        else:
+            with open(lock_file_path, encoding="utf-8") as f:
+                content = f.read().strip()
 
-                error_msg.append(f"  PID: {existing_info['pid']}")
-                error_msg.append(f"  Version: {existing_info['ha_version']}")
-                error_msg.append(f"  Started: {start_time}")
+        if content:
+            existing_info = json.loads(content)
+            start_dt = datetime.fromtimestamp(existing_info["start_ts"])
+            # Format with timezone abbreviation if available, otherwise add local time indicator
+            if tz_abbr := start_dt.strftime("%Z"):
+                start_time = start_dt.strftime(f"%Y-%m-%d %H:%M:%S {tz_abbr}")
             else:
-                error_msg.append("  Unable to read lock file details.")
+                start_time = start_dt.strftime("%Y-%m-%d %H:%M:%S") + " (local time)"
+
+            error_msg.append(f"  PID: {existing_info['pid']}")
+            error_msg.append(f"  Version: {existing_info['ha_version']}")
+            error_msg.append(f"  Started: {start_time}")
+        else:
+            error_msg.append("  Unable to read lock file details.")
     except (json.JSONDecodeError, OSError) as ex:
         error_msg.append(f"  Unable to read lock file details: {ex}")
 
@@ -131,16 +142,33 @@ def ensure_single_execution(config_dir: str) -> Generator[SingleExecutionLock]:
     # Open with 'a+' mode to avoid truncating existing content
     # This allows us to read existing content if lock fails
     with open(lock_file_path, "a+", encoding="utf-8") as lock_file:
+        # Ensure close-on-exec so child processes never inherit the lock fd
+        try:
+            fd = lock_file.fileno()
+            cur_flags = fcntl.fcntl(fd, fcntl.F_GETFD)
+            fcntl.fcntl(fd, fcntl.F_SETFD, cur_flags | fcntl.FD_CLOEXEC)
+        except Exception:
+            # Best-effort; safe to continue without this optimization
+            pass
+
         # Try to acquire an exclusive, non-blocking lock
-        # This will raise BlockingIOError if lock is already held
+        # This will raise BlockingIOError or OSError(EAGAIN/EACCES/EWOULDBLOCK)
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            # Another instance is already running
-            _report_existing_instance(lock_file_path, config_dir)
-            lock_context.exit_code = 1
-            yield lock_context
-            return  # Exit early since we couldn't get the lock
+        except (BlockingIOError, OSError) as ex:
+            err = getattr(ex, "errno", None)
+            if isinstance(ex, BlockingIOError) or err in {
+                errno.EAGAIN,
+                errno.EACCES,
+                getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+            }:
+                # Another instance is already running
+                _report_existing_instance(lock_file_path, config_dir, open_file=lock_file)
+                lock_context.exit_code = 1
+                yield lock_context
+                return  # Exit early since we couldn't get the lock
+            # Unexpected error -> re-raise
+            raise
 
         # If we got the lock (no exception), write our instance info
         _write_lock_info(lock_file)
