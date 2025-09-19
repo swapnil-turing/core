@@ -24,7 +24,7 @@ from typing import Any
 import packaging.tags
 
 from . import bootstrap
-from .const import __version__
+from .const import __version__, RESTART_EXIT_CODE
 from .core import callback
 from .helpers.frame import warn_use
 from .util.executor import InterruptibleThreadPoolExecutor
@@ -265,18 +265,25 @@ def run(runtime_config: RuntimeConfig) -> int:
     set_open_file_descriptor_limit()
     asyncio.set_event_loop_policy(HassEventLoopPolicy(runtime_config.debug))
     # Backport of cpython 3.9 asyncio.run with a _cancel_all_tasks that times out
-    loop = asyncio.new_event_loop()
-    try:
-        asyncio.set_event_loop(loop)
-        return loop.run_until_complete(setup_and_run_hass(runtime_config))
-    finally:
+    exit_code = RESTART_EXIT_CODE
+    while exit_code == RESTART_EXIT_CODE:
+        loop = asyncio.new_event_loop()
         try:
-            _cancel_all_tasks_with_timeout(loop, TASK_CANCELATION_TIMEOUT)
-            loop.run_until_complete(loop.shutdown_asyncgens())
-            loop.run_until_complete(loop.shutdown_default_executor())
+            asyncio.set_event_loop(loop)
+            exit_code = loop.run_until_complete(setup_and_run_hass(runtime_config))
         finally:
-            asyncio.set_event_loop(None)
-            loop.close()
+            try:
+                _cancel_all_tasks_with_timeout(loop, TASK_CANCELATION_TIMEOUT)
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.run_until_complete(loop.shutdown_default_executor())
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
+
+        if exit_code == RESTART_EXIT_CODE:
+            _LOGGER.info("Home Assistant restart requested; reloading without exiting process")
+
+    return exit_code
 
 
 def _cancel_all_tasks_with_timeout(
