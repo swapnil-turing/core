@@ -172,6 +172,61 @@ class RuntimeConfig:
     safe_mode: bool = False
 
 
+class RuntimeConfigurationParser:
+    """Handle runtime configuration parsing and system setup."""
+
+    def __init__(self, runtime_config: RuntimeConfig) -> None:
+        """Initialize the configuration parser."""
+        self.runtime_config = runtime_config
+        self._validated_config: RuntimeConfig | None = None
+
+    def parse_and_validate(self) -> RuntimeConfig:
+        """Parse and validate the runtime configuration.
+
+        Returns:
+            Validated RuntimeConfig instance.
+
+        Raises:
+            ValueError: If configuration is invalid.
+        """
+        if self._validated_config is not None:
+            return self._validated_config
+
+        # Validate config directory exists and is accessible
+        config_path = Path(self.runtime_config.config_dir)
+        if not config_path.exists():
+            raise ValueError(f"Configuration directory does not exist: {config_path}")
+        if not config_path.is_dir():
+            raise ValueError(f"Configuration path is not a directory: {config_path}")
+
+        # Validate logging configuration
+        if self.runtime_config.log_rotate_days is not None:
+            if self.runtime_config.log_rotate_days <= 0:
+                raise ValueError("log_rotate_days must be positive")
+
+        if self.runtime_config.log_file:
+            log_file_path = Path(self.runtime_config.log_file)
+            # Check if log file directory is writable
+            log_dir = log_file_path.parent
+            if log_dir.exists() and not os.access(log_dir, os.W_OK):
+                raise ValueError(f"Log file directory is not writable: {log_dir}")
+
+        self._validated_config = self.runtime_config
+        return self._validated_config
+
+    def setup_system_configuration(self) -> None:
+        """Set up system-level configuration based on runtime config."""
+        # Enable posix_spawn optimization
+        _enable_posix_spawn()
+
+        # Set file descriptor limits
+        set_open_file_descriptor_limit()
+
+    def get_event_loop_policy(self) -> HassEventLoopPolicy:
+        """Get the configured event loop policy."""
+        return HassEventLoopPolicy(self.runtime_config.debug)
+
+
 class HassEventLoopPolicy(asyncio.DefaultEventLoopPolicy):
     """Event loop policy for Home Assistant."""
 
@@ -233,17 +288,63 @@ def _async_loop_exception_handler(_: Any, context: dict[str, Any]) -> None:
     )
 
 
+class ExecutionOrchestrator:
+    """Handle execution orchestration for Home Assistant."""
+
+    def __init__(self, runtime_config: RuntimeConfig) -> None:
+        """Initialize the execution orchestrator."""
+        self.runtime_config = runtime_config
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    async def setup_and_run_hass(self) -> int:
+        """Set up Home Assistant and run.
+
+        Returns:
+            Exit code (0 for success, non-zero for failure).
+        """
+        hass = await bootstrap.async_setup_hass(self.runtime_config)
+
+        if hass is None:
+            return 1
+
+        # threading._shutdown can deadlock forever
+        threading._shutdown = deadlock_safe_shutdown  # type: ignore[attr-defined]  # noqa: SLF001
+
+        return await hass.async_run()
+
+    def create_event_loop(self) -> asyncio.AbstractEventLoop:
+        """Create and configure the event loop."""
+        self._loop = asyncio.new_event_loop()
+        return self._loop
+
+    async def cleanup_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Clean up the event loop with proper task cancellation."""
+        try:
+            _cancel_all_tasks_with_timeout(loop, TASK_CANCELATION_TIMEOUT)
+            await loop.shutdown_asyncgens()
+            await loop.shutdown_default_executor()
+        finally:
+            asyncio.set_event_loop(None)
+            loop.close()
+
+    def run_event_loop(self, loop: asyncio.AbstractEventLoop) -> int:
+        """Run the event loop with the Home Assistant setup.
+
+        Returns:
+            Exit code from Home Assistant execution.
+        """
+        asyncio.set_event_loop(loop)
+        try:
+            return loop.run_until_complete(self.setup_and_run_hass())
+        finally:
+            # Cleanup will be handled by the main run function
+            pass
+
+
 async def setup_and_run_hass(runtime_config: RuntimeConfig) -> int:
     """Set up Home Assistant and run."""
-    hass = await bootstrap.async_setup_hass(runtime_config)
-
-    if hass is None:
-        return 1
-
-    # threading._shutdown can deadlock forever
-    threading._shutdown = deadlock_safe_shutdown  # type: ignore[attr-defined]  # noqa: SLF001
-
-    return await hass.async_run()
+    orchestrator = ExecutionOrchestrator(runtime_config)
+    return await orchestrator.setup_and_run_hass()
 
 
 def _enable_posix_spawn() -> None:
@@ -260,16 +361,49 @@ def _enable_posix_spawn() -> None:
 
 
 def run(runtime_config: RuntimeConfig) -> int:
-    """Run Home Assistant."""
-    _enable_posix_spawn()
-    set_open_file_descriptor_limit()
-    asyncio.set_event_loop_policy(HassEventLoopPolicy(runtime_config.debug))
-    # Backport of cpython 3.9 asyncio.run with a _cancel_all_tasks that times out
-    loop = asyncio.new_event_loop()
+    """Run Home Assistant.
+
+    This function separates concerns by:
+    1. Parsing and validating runtime configuration
+    2. Setting up system configuration
+    3. Orchestrating the execution lifecycle
+
+    Args:
+        runtime_config: Configuration for running Home Assistant.
+
+    Returns:
+        Exit code (0 for success, non-zero for failure).
+    """
+    # Step 1: Parse and validate configuration
+    config_parser = RuntimeConfigurationParser(runtime_config)
     try:
+        validated_config = config_parser.parse_and_validate()
+    except ValueError as err:
+        _LOGGER.error("Invalid runtime configuration: %s", err)
+        return 1
+
+    # Step 2: Set up system configuration
+    config_parser.setup_system_configuration()
+
+    # Step 3: Create execution orchestrator
+    orchestrator = ExecutionOrchestrator(validated_config)
+
+    # Step 4: Set up event loop policy and create event loop
+    event_loop_policy = config_parser.get_event_loop_policy()
+    asyncio.set_event_loop_policy(event_loop_policy)
+
+    # Step 5: Run the execution orchestrator with proper cleanup
+    loop = orchestrator.create_event_loop()
+    try:
+        # Set the event loop for this thread
         asyncio.set_event_loop(loop)
-        return loop.run_until_complete(setup_and_run_hass(runtime_config))
+
+        # Run Home Assistant setup and execution
+        exit_code = loop.run_until_complete(orchestrator.setup_and_run_hass())
+
+        return exit_code
     finally:
+        # Ensure proper cleanup of the event loop
         try:
             _cancel_all_tasks_with_timeout(loop, TASK_CANCELATION_TIMEOUT)
             loop.run_until_complete(loop.shutdown_asyncgens())
