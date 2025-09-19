@@ -116,14 +116,20 @@ def _report_existing_instance(lock_file_path: Path, config_dir: str) -> None:
 
 
 @contextmanager
-def ensure_single_execution(config_dir: str) -> Generator[SingleExecutionLock]:
-    """Ensure only one Home Assistant instance runs per config directory.
+def ensure_single_execution(
+    config_dir: str,
+    *,
+    read_only: bool = False,
+) -> Generator[SingleExecutionLock]:
+    """Ensure safe instance execution per config directory.
 
-    Uses file locking to prevent multiple instances from running with the
-    same configuration directory, which can cause data corruption.
+    - When read_only is False (default): acquire an exclusive lock to prevent any
+      other instances (readers or writers) from running concurrently.
+    - When read_only is True: acquire a shared lock allowing multiple observers
+      to run concurrently as long as no writer holds the lock.
 
-    Returns a context object with exit_code attribute that will be set
-    if another instance is already running.
+    Returns a context object with exit_code attribute set to 1 if the desired
+    lock cannot be acquired (i.e., a conflicting instance is already running).
     """
     lock_file_path = Path(config_dir) / LOCK_FILE_NAME
     lock_context = SingleExecutionLock()
@@ -131,19 +137,23 @@ def ensure_single_execution(config_dir: str) -> Generator[SingleExecutionLock]:
     # Open with 'a+' mode to avoid truncating existing content
     # This allows us to read existing content if lock fails
     with open(lock_file_path, "a+", encoding="utf-8") as lock_file:
-        # Try to acquire an exclusive, non-blocking lock
-        # This will raise BlockingIOError if lock is already held
+        # Select shared vs exclusive lock based on read_only flag
+        lock_flag = fcntl.LOCK_SH if read_only else fcntl.LOCK_EX
+
+        # Try to acquire a non-blocking lock
+        # This will raise BlockingIOError if a conflicting lock is already held
         try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_file.fileno(), lock_flag | fcntl.LOCK_NB)
         except BlockingIOError:
-            # Another instance is already running
+            # A conflicting instance is already running
             _report_existing_instance(lock_file_path, config_dir)
             lock_context.exit_code = 1
             yield lock_context
-            return  # Exit early since we couldn't get the lock
+            return  # Exit early since we couldn't get the requested lock
 
-        # If we got the lock (no exception), write our instance info
-        _write_lock_info(lock_file)
+        # Only writers update the lock file metadata to avoid concurrent writes from readers
+        if not read_only:
+            _write_lock_info(lock_file)
 
         # Yield the context - lock will be released when the with statement closes the file
         # IMPORTANT: We don't unlink the file to avoid races where multiple processes

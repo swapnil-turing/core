@@ -434,3 +434,69 @@ def test_ensure_single_execution_sequential_runs(tmp_path: Path) -> None:
 
     # Lock file should still exist after second run (not unlinked)
     assert lock_file_path.exists()
+
+
+
+def test_ensure_single_execution_allows_multiple_read_only_instances(
+    tmp_path: Path,
+) -> None:
+    """Allow multiple read-only observer instances concurrently."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # Hold a shared lock (simulating another read-only observer)
+    with open(lock_file_path, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+        # Another read-only instance should be allowed
+        with runner.ensure_single_execution(config_dir, read_only=True) as lock:
+            assert lock.exit_code is None
+            assert lock_file_path.exists()
+            # Read-only instances should not write metadata
+            assert lock_file_path.stat().st_size == 0
+
+
+def test_ensure_single_execution_writer_blocked_by_read_only(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """A writer should be blocked if a read-only observer holds a shared lock."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    with open(lock_file_path, "a+", encoding="utf-8") as lock_file:
+        # Simulate existing read-only observer holding a shared lock
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+        # Writer should be blocked
+        with runner.ensure_single_execution(config_dir) as lock:
+            assert lock.exit_code == 1
+
+    captured = capfd.readouterr()
+    assert "Another Home Assistant instance is already running!" in captured.err
+
+
+def test_ensure_single_execution_read_only_blocked_by_writer(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """A read-only observer should be blocked when a writer holds the lock."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    with open(lock_file_path, "w+", encoding="utf-8") as lock_file:
+        # Simulate writer holding exclusive lock
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        instance_info = {
+            "pid": 22222,
+            "version": 1,
+            "ha_version": "2025.4.0",
+            "start_ts": time.time(),
+        }
+        json.dump(instance_info, lock_file)
+        lock_file.flush()
+
+        # Read-only observer should be blocked by writer
+        with runner.ensure_single_execution(config_dir, read_only=True) as lock:
+            assert lock.exit_code == 1
+
+    captured = capfd.readouterr()
+    assert "Another Home Assistant instance is already running!" in captured.err
