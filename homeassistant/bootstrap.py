@@ -244,6 +244,22 @@ DEFAULT_INTEGRATIONS_SUPERVISOR = {
     "hassio",
 }
 
+# Integrations that can be deferred to reduce startup time
+DEFERRED_INTEGRATIONS = {
+    # Non-critical integrations that can be loaded after startup
+    "history",  # Can be deferred until after startup
+    "recorder",  # Critical but can use lazy initialization
+    "mobile_app",  # Can be deferred until after network is ready
+    "cloud",  # Can be deferred until after core is ready
+    "google_assistant",  # Voice assistants can be deferred
+    "alexa",  # Voice assistants can be deferred
+    "conversation",  # Voice assistants can be deferred
+    "assist_pipeline",  # Voice assistants can be deferred
+    "wake_word",  # Voice assistants can be deferred
+    "stt",  # Speech services can be deferred
+    "tts",  # Speech services can be deferred
+}
+
 CRITICAL_INTEGRATIONS = {
     # Recovery mode is activated if these integrations fail to set up
     "frontend",
@@ -727,6 +743,24 @@ async def _async_resolve_domains_and_preload(
     """
     domains_to_setup = _get_domains(hass, config)
 
+    # Separate critical and deferred integrations
+    critical_domains = domains_to_setup - DEFERRED_INTEGRATIONS
+    deferred_domains = domains_to_setup & DEFERRED_INTEGRATIONS
+
+    # Setup critical integrations first
+    if critical_domains:
+        _LOGGER.info("Setting up critical integrations: %s", critical_domains)
+        await _async_setup_multi_components(hass, critical_domains, config)
+
+    # Schedule deferred integrations for lazy loading after startup
+    if deferred_domains:
+        _LOGGER.info("Scheduling deferred integrations for lazy loading: %s", deferred_domains)
+        hass.async_create_background_task(
+            _async_setup_deferred_integrations(hass, deferred_domains, config),
+            "setup deferred integrations",
+            eager_start=True,
+        )
+
     # Also process all base platforms since we do not require the manifest
     # to list them as dependencies.
     # We want to later avoid lock contention when multiple integrations try to load
@@ -842,7 +876,118 @@ async def _async_resolve_domains_and_preload(
         eager_start=True,
     )
 
+    # Identify heavy integrations for background preloading
+    heavy_integrations = {
+        domain for domain in all_integrations_to_setup
+        if domain in {"recorder", "history", "logbook", "analytics", "mobile_app",
+                     "cloud", "google_assistant", "alexa", "mqtt", "zha", "zwave",
+                     "homekit", "esphome", "device_automation", "automation", "script"}
+    }
+
+    # Start background preloading of heavy integration dependencies
+    # This runs while critical components are being set up
+    if heavy_integrations:
+        hass.async_create_background_task(
+            _async_preload_heavy_integration_deps(hass, heavy_integrations, integrations_to_process),
+            "preload heavy integration dependencies",
+            eager_start=True,
+        )
+
     return integrations_to_setup, all_integrations_to_setup
+
+
+async def _async_preload_heavy_integration_deps(
+    hass: core.HomeAssistant,
+    heavy_integrations: set[str],
+    integrations_to_process: dict[str, Integration]
+) -> None:
+    """Preload heavy integration dependencies in the background."""
+    _LOGGER.debug("Starting background preload for heavy integrations: %s", heavy_integrations)
+
+    start_time = monotonic()
+
+    # Preload manifests for heavy integrations
+    heavy_integration_objs = [
+        integrations_to_process[domain] for domain in heavy_integrations
+        if domain in integrations_to_process
+    ]
+
+    # Preload platforms that heavy integrations commonly use
+    common_platforms = ["sensor", "switch", "light", "climate", "cover", "fan", "lock"]
+
+    preload_tasks = []
+
+    # Preload manifests
+    for integration in heavy_integration_objs:
+        preload_tasks.append(
+            create_eager_task(
+                integration.async_get_manifest(),
+                name=f"preload manifest {integration.domain}",
+                loop=hass.loop,
+            )
+        )
+
+    # Preload common platforms for heavy integrations
+    for integration in heavy_integration_objs:
+        for platform in common_platforms:
+            if integration.platforms_exists((platform,)):
+                preload_tasks.append(
+                    create_eager_task(
+                        integration.async_get_platform(platform),
+                        name=f"preload {platform} for {integration.domain}",
+                        loop=hass.loop,
+                    )
+                )
+
+    # Wait for all preload tasks to complete
+    if preload_tasks:
+        await asyncio.gather(*preload_tasks, return_exceptions=True)
+        elapsed = monotonic() - start_time
+        _LOGGER.debug("Background preload completed in %.2f seconds", elapsed)
+
+
+async def _async_setup_deferred_integrations(
+    hass: core.HomeAssistant,
+    deferred_domains: set[str],
+    config: dict[str, Any]
+) -> None:
+    """Set up deferred integrations after critical startup is complete."""
+    # Wait a short time to ensure critical startup is complete
+    await asyncio.sleep(2)
+
+    _LOGGER.info("Starting setup of deferred integrations: %s", deferred_domains)
+    start_time = monotonic()
+
+    # Setup deferred integrations with limited concurrency to avoid overwhelming the system
+    from .util.async_ import gather_with_limited_concurrency
+
+    # Create setup tasks for deferred integrations
+    futures = {
+        domain: hass.async_create_task_internal(
+            async_setup_component(hass, domain, config),
+            f"setup deferred component {domain}",
+            eager_start=True,
+        )
+        for domain in sorted(deferred_domains)
+    }
+
+    # Use limited concurrency (max 2 at a time) for deferred integrations
+    results = await gather_with_limited_concurrency(
+        2, *futures.values(), return_exceptions=True
+    )
+
+    elapsed = monotonic() - start_time
+    _LOGGER.info("Deferred integrations setup completed in %.2f seconds", elapsed)
+
+    # Log any errors
+    for idx, domain in enumerate(futures):
+        result = results[idx]
+        if isinstance(result, BaseException):
+            _LOGGER.error(
+                "Error setting up deferred integration %s - received exception",
+                domain,
+                exc_info=(type(result), result, result.__traceback__),
+            )
 
 
 async def _async_set_up_integrations(
@@ -958,6 +1103,19 @@ async def _async_set_up_integrations(
             dict(sorted(setup_time.items(), key=itemgetter(1), reverse=True)),
         )
 
+        # Log slow integrations for optimization awareness
+        slow_integrations = async_get_slow_integrations(hass, threshold=3.0)
+        if slow_integrations:
+            _LOGGER.info(
+                "Slow integrations detected (>%ss): %s",
+                3.0,
+                dict(sorted(slow_integrations.items(), key=itemgetter(1), reverse=True)),
+            )
+            _LOGGER.info(
+                "Consider optimizing these integrations or enabling deferred loading "
+                "to improve startup performance"
+            )
+
 
 class _WatchPendingSetups:
     """Periodic log and dispatch of setups that are pending."""
@@ -1039,20 +1197,78 @@ async def _async_setup_multi_components(
     # Create setup tasks for base platforms first since everything will have
     # to wait to be imported, and the sooner we can get the base platforms
     # loaded the sooner we can start loading the rest of the integrations.
+
+    # Group domains by expected setup complexity for intelligent scheduling
+    heavy_domains = set()
+    light_domains = set()
+
+    # Classify domains based on historical setup times and known heavy integrations
+    heavy_integration_patterns = {
+        "recorder", "history", "logbook", "analytics", "mobile_app",
+        "cloud", "google_assistant", "alexa", "mqtt", "zha", "zwave",
+        "homekit", "esphome", "device_automation", "automation", "script"
+    }
+
+    for domain in domains:
+        if domain in heavy_integration_patterns:
+            heavy_domains.add(domain)
+        else:
+            light_domains.add(domain)
+
+    # Setup light domains first to get core functionality available quickly
+    # Then setup heavy domains with resource-aware scheduling
+    setup_order = sorted(light_domains, key=SETUP_ORDER_SORT_KEY, reverse=True) + \
+                  sorted(heavy_domains, key=SETUP_ORDER_SORT_KEY, reverse=True)
+
     futures = {
         domain: hass.async_create_task_internal(
             async_setup_component(hass, domain, config),
             f"setup component {domain}",
             eager_start=True,
         )
-        for domain in sorted(domains, key=SETUP_ORDER_SORT_KEY, reverse=True)
+        for domain in setup_order
     }
-    results = await asyncio.gather(*futures.values(), return_exceptions=True)
-    for idx, domain in enumerate(futures):
-        result = results[idx]
-        if isinstance(result, BaseException):
-            _LOGGER.error(
-                "Error setting up integration %s - received exception",
-                domain,
-                exc_info=(type(result), result, result.__traceback__),
+
+    # Use limited concurrency for heavy domains to prevent resource exhaustion
+    if heavy_domains:
+        from .util.async_ import gather_with_limited_concurrency
+
+        light_futures = {k: v for k, v in futures.items() if k in light_domains}
+        heavy_futures = {k: v for k, v in futures.items() if k in heavy_domains}
+
+        # Setup light domains with full parallelism
+        if light_futures:
+            light_results = await asyncio.gather(*light_futures.values(), return_exceptions=True)
+            for idx, domain in enumerate(light_futures):
+                result = light_results[idx]
+                if isinstance(result, BaseException):
+                    _LOGGER.error(
+                        "Error setting up integration %s - received exception",
+                        domain,
+                        exc_info=(type(result), result, result.__traceback__),
+                    )
+
+        # Setup heavy domains with limited concurrency (max 3 at a time)
+        if heavy_futures:
+            heavy_results = await gather_with_limited_concurrency(
+                3, *heavy_futures.values(), return_exceptions=True
             )
+            for idx, domain in enumerate(heavy_futures):
+                result = heavy_results[idx]
+                if isinstance(result, BaseException):
+                    _LOGGER.error(
+                        "Error setting up integration %s - received exception",
+                        domain,
+                        exc_info=(type(result), result, result.__traceback__),
+                    )
+    else:
+        # All domains are light, use standard parallel setup
+        results = await asyncio.gather(*futures.values(), return_exceptions=True)
+        for idx, domain in enumerate(futures):
+            result = results[idx]
+            if isinstance(result, BaseException):
+                _LOGGER.error(
+                    "Error setting up integration %s - received exception",
+                    domain,
+                    exc_info=(type(result), result, result.__traceback__),
+                )

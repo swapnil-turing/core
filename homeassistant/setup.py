@@ -826,6 +826,39 @@ def async_get_setup_timings(hass: core.HomeAssistant) -> dict[str, float]:
 
 
 @callback
+def async_get_slow_integrations(hass: core.HomeAssistant, threshold: float = 5.0) -> dict[str, float]:
+    """Return integrations that took longer than threshold seconds to setup."""
+    timings = async_get_setup_timings(hass)
+    return {
+        domain: time_taken
+        for domain, time_taken in timings.items()
+        if time_taken > threshold
+    }
+
+
+@callback
+def async_optimize_setup_order(hass: core.HomeAssistant, domains: set[str]) -> list[str]:
+    """Optimize setup order based on historical timing data."""
+    # Known heavy integrations that should be setup earlier to avoid blocking
+    heavy_integrations = {
+        "recorder", "history", "logbook", "analytics", "mobile_app",
+        "cloud", "google_assistant", "alexa", "mqtt", "zha", "zwave",
+        "homekit", "esphome", "device_automation", "automation", "script"
+    }
+
+    # Get historical setup times if available
+    historical_times = async_get_setup_timings(hass)
+
+    def setup_priority(domain: str) -> tuple[int, float, str]:
+        """Return priority tuple for sorting: (is_heavy, historical_time, domain)."""
+        is_heavy = 0 if domain in heavy_integrations else 1
+        hist_time = historical_times.get(domain, 0.0)
+        return (is_heavy, -hist_time, domain)  # Heavy domains first, then by historical time
+
+    return sorted(domains, key=setup_priority)
+
+
+@callback
 def async_get_domain_setup_times(
     hass: core.HomeAssistant, domain: str
 ) -> Mapping[str | None, dict[SetupPhases, float]]:
