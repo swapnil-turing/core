@@ -434,3 +434,134 @@ def test_ensure_single_execution_sequential_runs(tmp_path: Path) -> None:
 
     # Lock file should still exist after second run (not unlinked)
     assert lock_file_path.exists()
+
+
+def test_graceful_reload_enabled_by_default(tmpdir: py.path.local) -> None:
+    """Test that graceful reload is enabled by default in RuntimeConfig."""
+    test_dir = tmpdir.mkdir("config")
+    config = runner.RuntimeConfig(test_dir)
+
+    assert config.graceful_reload is True
+    assert config.max_reload_attempts == 3
+    assert config.reload_count == 0
+
+
+def test_graceful_reload_disabled(tmpdir: py.path.local) -> None:
+    """Test graceful reload can be disabled."""
+    test_dir = tmpdir.mkdir("config")
+    config = runner.RuntimeConfig(test_dir, graceful_reload=False)
+
+    assert config.graceful_reload is False
+
+
+def test_graceful_reload_single_attempt(
+    hass: HomeAssistant, tmpdir: py.path.local
+) -> None:
+    """Test graceful reload with single restart attempt."""
+    test_dir = tmpdir.mkdir("config")
+    config = runner.RuntimeConfig(test_dir)
+
+    # Mock async_run to return RESTART_EXIT_CODE first time, then 0
+    call_count = 0
+
+    async def mock_async_run(*, attach_signals: bool = True) -> int:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return runner.RESTART_EXIT_CODE
+        return 0
+
+    with (
+        patch.object(runner, "TASK_CANCELATION_TIMEOUT", 0.1),
+        patch("homeassistant.bootstrap.async_setup_hass", return_value=hass),
+        patch("threading._shutdown"),
+        patch("homeassistant.core.HomeAssistant.async_run", mock_async_run),
+    ):
+        result = runner.run(config)
+
+    # Should have called async_run twice (initial + reload)
+    assert call_count == 2
+    assert result == 0
+    assert config.reload_count == 1
+
+
+def test_graceful_reload_max_attempts_exceeded(
+    hass: HomeAssistant, tmpdir: py.path.local
+) -> None:
+    """Test graceful reload stops after max attempts."""
+    test_dir = tmpdir.mkdir("config")
+    config = runner.RuntimeConfig(test_dir, max_reload_attempts=2)
+
+    # Mock async_run to always return RESTART_EXIT_CODE
+    call_count = 0
+
+    async def mock_async_run(*, attach_signals: bool = True) -> int:
+        nonlocal call_count
+        call_count += 1
+        return runner.RESTART_EXIT_CODE
+
+    with (
+        patch.object(runner, "TASK_CANCELATION_TIMEOUT", 0.1),
+        patch("homeassistant.bootstrap.async_setup_hass", return_value=hass),
+        patch("threading._shutdown"),
+        patch("homeassistant.core.HomeAssistant.async_run", mock_async_run),
+    ):
+        result = runner.run(config)
+
+    # Should have called async_run 3 times (initial + 2 reloads)
+    assert call_count == 3
+    assert result == runner.RESTART_EXIT_CODE
+    assert config.reload_count == 2
+
+
+def test_graceful_reload_with_exception_recovery(
+    hass: HomeAssistant, tmpdir: py.path.local
+) -> None:
+    """Test graceful reload recovers from exceptions."""
+    test_dir = tmpdir.mkdir("config")
+    config = runner.RuntimeConfig(test_dir)
+
+    call_count = 0
+
+    async def mock_async_run(*, attach_signals: bool = True) -> int:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            raise RuntimeError("Simulated error")
+        return 0
+
+    with (
+        patch.object(runner, "TASK_CANCELATION_TIMEOUT", 0.1),
+        patch("homeassistant.bootstrap.async_setup_hass", return_value=hass),
+        patch("threading._shutdown"),
+        patch("homeassistant.core.HomeAssistant.async_run", mock_async_run),
+    ):
+        result = runner.run(config)
+
+    # Should have called async_run twice (failed + recovery)
+    assert call_count == 2
+    assert result == 0
+    assert config.reload_count == 1
+
+
+def test_graceful_reload_disabled_ignores_restart_exit_code(
+    hass: HomeAssistant, tmpdir: py.path.local
+) -> None:
+    """Test that graceful reload disabled ignores restart exit code."""
+    test_dir = tmpdir.mkdir("config")
+    config = runner.RuntimeConfig(test_dir, graceful_reload=False)
+
+    async def mock_async_run(*, attach_signals: bool = True) -> int:
+        return runner.RESTART_EXIT_CODE
+
+    with (
+        patch.object(runner, "TASK_CANCELATION_TIMEOUT", 0.1),
+        patch("homeassistant.bootstrap.async_setup_hass", return_value=hass),
+        patch("threading._shutdown"),
+        patch("homeassistant.core.HomeAssistant.async_run", mock_async_run),
+    ):
+        result = runner.run(config)
+
+    # Should return RESTART_EXIT_CODE without attempting reload
+    assert result == runner.RESTART_EXIT_CODE
+    assert config.reload_count == 0

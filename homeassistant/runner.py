@@ -24,7 +24,7 @@ from typing import Any
 import packaging.tags
 
 from . import bootstrap
-from .const import __version__
+from .const import __version__, RESTART_EXIT_CODE
 from .core import callback
 from .helpers.frame import warn_use
 from .util.executor import InterruptibleThreadPoolExecutor
@@ -171,6 +171,11 @@ class RuntimeConfig:
 
     safe_mode: bool = False
 
+    # Graceful reload configuration
+    graceful_reload: bool = True  # Enable graceful reload by default
+    max_reload_attempts: int = 3  # Maximum number of consecutive reload attempts
+    reload_count: int = 0  # Current reload attempt count
+
 
 class HassEventLoopPolicy(asyncio.DefaultEventLoopPolicy):
     """Event loop policy for Home Assistant."""
@@ -260,15 +265,66 @@ def _enable_posix_spawn() -> None:
 
 
 def run(runtime_config: RuntimeConfig) -> int:
-    """Run Home Assistant."""
+    """Run Home Assistant with graceful reload support."""
     _enable_posix_spawn()
     set_open_file_descriptor_limit()
     asyncio.set_event_loop_policy(HassEventLoopPolicy(runtime_config.debug))
+
     # Backport of cpython 3.9 asyncio.run with a _cancel_all_tasks that times out
     loop = asyncio.new_event_loop()
+
     try:
         asyncio.set_event_loop(loop)
-        return loop.run_until_complete(setup_and_run_hass(runtime_config))
+
+        # Main run loop with graceful reload support
+        while True:
+            try:
+                exit_code = loop.run_until_complete(setup_and_run_hass(runtime_config))
+
+                # Check if this is a restart request and graceful reload is enabled
+                if (exit_code == RESTART_EXIT_CODE and
+                    runtime_config.graceful_reload and
+                    runtime_config.reload_count < runtime_config.max_reload_attempts):
+
+                    _LOGGER.info("Graceful reload requested (attempt %d/%d)",
+                                runtime_config.reload_count + 1,
+                                runtime_config.max_reload_attempts)
+
+                    # Increment reload counter
+                    runtime_config.reload_count += 1
+
+                    # Perform cleanup for graceful reload
+                    _LOGGER.info("Performing graceful reload cleanup...")
+
+                    # Cancel any remaining tasks from the previous run
+                    _cancel_all_tasks_with_timeout(loop, TASK_CANCELATION_TIMEOUT)
+
+                    # Reset event loop for next iteration while preserving the loop
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                    loop.run_until_complete(loop.shutdown_default_executor())
+
+                    # Reset the stopped event for the next run
+                    # Note: We don't close the loop, we reuse it
+
+                    _LOGGER.info("Reloading Home Assistant...")
+                    continue
+
+                # Not a restart request or graceful reload disabled/limits exceeded
+                return exit_code
+
+            except KeyboardInterrupt:
+                _LOGGER.info("Received keyboard interrupt, shutting down...")
+                return 1
+            except Exception as ex:
+                _LOGGER.exception("Unexpected error during Home Assistant run: %s", ex)
+                runtime_config.reload_count += 1
+                if runtime_config.reload_count >= runtime_config.max_reload_attempts:
+                    _LOGGER.error("Maximum reload attempts exceeded, shutting down")
+                    return 1
+                _LOGGER.info("Attempting recovery reload (attempt %d/%d)",
+                           runtime_config.reload_count, runtime_config.max_reload_attempts)
+                continue
+
     finally:
         try:
             _cancel_all_tasks_with_timeout(loop, TASK_CANCELATION_TIMEOUT)

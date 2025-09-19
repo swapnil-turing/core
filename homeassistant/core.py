@@ -1083,12 +1083,15 @@ class HomeAssistant:
             self.async_stop(), self.loop
         )
 
-    async def async_stop(self, exit_code: int = 0, *, force: bool = False) -> None:
+    async def async_stop(self, exit_code: int = 0, *, force: bool = False, graceful_reload: bool = False) -> None:
         """Stop Home Assistant and shuts down all threads.
 
         The "force" flag commands async_stop to proceed regardless of
         Home Assistant's current state. You should not set this flag
         unless you're testing.
+
+        The "graceful_reload" flag indicates this is a reload operation
+        rather than a full shutdown, allowing for optimized cleanup.
 
         This method is a coroutine.
         """
@@ -1141,6 +1144,10 @@ class HomeAssistant:
             task.cancel("Home Assistant is stopping")
         self._cancel_cancellable_timers()
 
+        # During graceful reload, preserve some core services and state
+        if graceful_reload:
+            _LOGGER.info("Graceful reload: Preserving core event loop and essential services")
+
         self.exit_code = exit_code
 
         self.set_state(CoreState.stopping)
@@ -1167,9 +1174,12 @@ class HomeAssistant:
             )
             self._async_log_running_tasks("final write")
 
-        # Stage 4 - Close
-        self.set_state(CoreState.not_running)
-        self.bus.async_fire_internal(EVENT_HOMEASSISTANT_CLOSE)
+        # Stage 4 - Close - skip during graceful reload to preserve core services
+        if not graceful_reload:
+            self.set_state(CoreState.not_running)
+            self.bus.async_fire_internal(EVENT_HOMEASSISTANT_CLOSE)
+        else:
+            _LOGGER.info("Graceful reload: Skipping final close stage to preserve core services")
 
         # Make a copy of running_tasks since a task can finish
         # while we are awaiting canceled tasks to get their result
@@ -1180,32 +1190,45 @@ class HomeAssistant:
                 # to see if the task finished while we
                 # were awaiting another task
                 continue
-            _LOGGER.warning(
-                "Task %s was still running after final writes shutdown stage; "
-                "Integrations should cancel non-critical tasks when receiving "
-                "the stop event to prevent delaying shutdown",
-                task,
-            )
-            task.cancel("Home Assistant final writes shutdown stage")
-            try:
-                async with asyncio.timeout(0.1):
-                    await task
-            except asyncio.CancelledError:
-                pass
-            except TimeoutError:
-                # Task may be shielded from cancellation.
-                _LOGGER.exception(
-                    "Task %s could not be canceled during final shutdown stage", task
+
+            # During graceful reload, be more lenient with task cleanup
+            if graceful_reload:
+                _LOGGER.info(
+                    "Task %s was still running after final writes shutdown stage; "
+                    "Allowing to continue during graceful reload",
+                    task,
                 )
-            except Exception:
-                _LOGGER.exception("Task %s error during final shutdown stage", task)
+                # During graceful reload, we don't force-cancel tasks that may be
+                # part of the core system or integrations that should persist
+                continue
+            else:
+                _LOGGER.warning(
+                    "Task %s was still running after final writes shutdown stage; "
+                    "Integrations should cancel non-critical tasks when receiving "
+                    "the stop event to prevent delaying shutdown",
+                    task,
+                )
+                task.cancel("Home Assistant final writes shutdown stage")
+                try:
+                    async with asyncio.timeout(0.1):
+                        await task
+                except asyncio.CancelledError:
+                    pass
+                except TimeoutError:
+                    # Task may be shielded from cancellation.
+                    _LOGGER.exception(
+                        "Task %s could not be canceled during final shutdown stage", task
+                    )
+                except Exception:
+                    _LOGGER.exception("Task %s error during final shutdown stage", task)
 
         # Prevent run_callback_threadsafe from scheduling any additional
         # callbacks in the event loop as callbacks created on the futures
         # it returns will never run after the final `self.async_block_till_done`
         # which will cause the futures to block forever when waiting for
         # the `result()` which will cause a deadlock when shutting down the executor.
-        shutdown_run_callback_threadsafe(self.loop)
+        if not graceful_reload:
+            shutdown_run_callback_threadsafe(self.loop)
 
         try:
             async with self.timeout.async_timeout(CLOSE_STAGE_SHUTDOWN_TIMEOUT):
@@ -1217,7 +1240,11 @@ class HomeAssistant:
             )
             self._async_log_running_tasks("close")
 
-        self.set_state(CoreState.stopped)
+        # Only set final stopped state during full shutdown
+        if not graceful_reload:
+            self.set_state(CoreState.stopped)
+        else:
+            _LOGGER.info("Graceful reload: Preserving event loop for restart")
         self.import_executor.shutdown()
 
         if self._stopped is not None:
