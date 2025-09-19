@@ -279,20 +279,29 @@ def run(runtime_config: RuntimeConfig) -> int:
             loop.close()
 
 
-def _cancel_all_tasks_with_timeout(
-    loop: asyncio.AbstractEventLoop, timeout: int
+def _all_tasks(loop: asyncio.AbstractEventLoop) -> set[asyncio.Task[Any]]:
+    """Return all tasks for the given loop."""
+    return asyncio.all_tasks(loop)
+
+
+def _cancel_tasks(tasks: set[asyncio.Task[Any]], message: str) -> None:
+    """Cancel a collection of tasks with a message."""
+    for task in tasks:
+        task.cancel(message)
+
+
+def _wait_for_tasks(
+    loop: asyncio.AbstractEventLoop, tasks: set[asyncio.Task[Any]], timeout: int
+) -> tuple[set[asyncio.Task[Any]], set[asyncio.Task[Any]]]:
+    """Wait for tasks to finish up to timeout; returns (done, pending)."""
+    return loop.run_until_complete(asyncio.wait(tasks, timeout=timeout))
+
+
+def _log_task_shutdown_outcomes(
+    loop: asyncio.AbstractEventLoop, tasks: set[asyncio.Task[Any]]
 ) -> None:
-    """Adapted _cancel_all_tasks from python 3.9 with a timeout."""
-    to_cancel = asyncio.all_tasks(loop)
-    if not to_cancel:
-        return
-
-    for task in to_cancel:
-        task.cancel("Final process shutdown")
-
-    loop.run_until_complete(asyncio.wait(to_cancel, timeout=timeout))
-
-    for task in to_cancel:
+    """Log tasks that failed to cancel or raised during shutdown."""
+    for task in tasks:
         if task.cancelled():
             continue
         if not task.done():
@@ -301,11 +310,26 @@ def _cancel_all_tasks_with_timeout(
                 task,
             )
             continue
-        if task.exception() is not None:
+        if (exc := task.exception()) is not None:
             loop.call_exception_handler(
                 {
                     "message": "unhandled exception during shutdown",
-                    "exception": task.exception(),
+                    "exception": exc,
                     "task": task,
                 }
             )
+
+
+def _cancel_all_tasks_with_timeout(
+    loop: asyncio.AbstractEventLoop, timeout: int
+) -> None:
+    """Adapted _cancel_all_tasks from python 3.9 with a timeout."""
+    to_cancel = _all_tasks(loop)
+    if not to_cancel:
+        return
+
+    _cancel_tasks(to_cancel, "Final process shutdown")
+
+    _wait_for_tasks(loop, to_cancel, timeout)
+
+    _log_task_shutdown_outcomes(loop, to_cancel)
