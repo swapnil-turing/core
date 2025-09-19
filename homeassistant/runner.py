@@ -282,7 +282,19 @@ def run(runtime_config: RuntimeConfig) -> int:
 def _cancel_all_tasks_with_timeout(
     loop: asyncio.AbstractEventLoop, timeout: int
 ) -> None:
-    """Adapted _cancel_all_tasks from python 3.9 with a timeout."""
+    """Cancel all running tasks with a timeout, adapted from Python 3.9's _cancel_all_tasks.
+
+    Key differences from the standard library implementation:
+    - Uses asyncio.wait() with a timeout instead of asyncio.gather() to prevent
+      indefinite blocking on tasks that don't respond to cancellation
+    - Logs warnings for tasks that are still running after the timeout expires
+    - Provides a specific cancellation message ("Final process shutdown")
+    - More robust handling of tasks that refuse to be cancelled
+
+    This prevents Home Assistant from hanging indefinitely during shutdown when
+    tasks don't properly handle cancellation, which is critical for ensuring
+    reliable restart/reload behavior in production environments.
+    """
     to_cancel = asyncio.all_tasks(loop)
     if not to_cancel:
         return
