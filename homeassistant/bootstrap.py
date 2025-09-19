@@ -301,6 +301,7 @@ async def async_setup_hass(
         return hass
 
     hass = await create_hass()
+    await runtime_config.async_run_hooks("after_hass_created", hass)
 
     if runtime_config.skip_pip or runtime_config.skip_pip_packages:
         _LOGGER.warning(
@@ -314,6 +315,7 @@ async def async_setup_hass(
     _LOGGER.info("Config directory: %s", runtime_config.config_dir)
 
     block_async_io.enable()
+    await runtime_config.async_run_hooks("before_config_load", hass)
 
     if not (recovery_mode := runtime_config.recovery_mode):
         config_dict = None
@@ -387,6 +389,8 @@ async def async_setup_hass(
             {"recovery_mode": {}, "http": http_conf},
             hass,
         )
+
+    await runtime_config.async_run_hooks("after_config_loaded", hass)
 
     if runtime_config.open_ui:
         hass.add_job(open_hass_ui, hass)

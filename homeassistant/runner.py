@@ -19,7 +19,8 @@ import threading
 import time
 from time import monotonic
 import traceback
-from typing import Any
+import inspect
+from typing import Any, Callable, Awaitable
 
 import packaging.tags
 
@@ -43,6 +44,14 @@ from .util.thread import deadlock_safe_shutdown
 #
 MAX_EXECUTOR_WORKERS = 64
 TASK_CANCELATION_TIMEOUT = 5
+
+# Supported custom plugin hook points during startup
+HOOK_POINTS: tuple[str, ...] = (
+    "after_hass_created",
+    "before_config_load",
+    "after_config_loaded",
+    "before_run",
+)
 
 # Lock file configuration
 LOCK_FILE_NAME = ".ha_run.lock"
@@ -153,7 +162,12 @@ def ensure_single_execution(config_dir: str) -> Generator[SingleExecutionLock]:
 
 @dataclasses.dataclass(slots=True)
 class RuntimeConfig:
-    """Class to hold the information for running Home Assistant."""
+    """Runtime settings and startup hooks.
+
+    plugin_hooks allows callers to register custom callables to be executed at
+    well-defined startup points. Each hook receives (hass, runtime_config) and
+    may be synchronous or async. Exceptions are logged and do not abort startup.
+    """
 
     config_dir: str
     skip_pip: bool = False
@@ -170,6 +184,46 @@ class RuntimeConfig:
     open_ui: bool = False
 
     safe_mode: bool = False
+
+    # Custom plugin hooks by hook point name
+    plugin_hooks: dict[str, list[Callable[[Any, "RuntimeConfig"], Any]]] = dataclasses.field(
+        default_factory=dict
+    )
+
+    def add_hook(
+        self, hook_point: str, hook: Callable[[Any, "RuntimeConfig"], Any]
+    ) -> None:
+        """Register a hook for a given startup point.
+
+        Unknown hook points are accepted but will log a warning.
+        """
+        if hook_point not in HOOK_POINTS:
+            _LOGGER.warning("Unknown hook point '%s'; valid: %s", hook_point, HOOK_POINTS)
+        self.plugin_hooks.setdefault(hook_point, []).append(hook)
+
+    async def async_run_hooks(self, hook_point: str, hass: Any | None) -> None:
+        """Run hooks for a given startup point, if any.
+
+        Hooks can be sync or async callables accepting (hass, runtime_config).
+        """
+        if not self.plugin_hooks:
+            return
+        hooks = self.plugin_hooks.get(hook_point, [])
+        if not hooks:
+            return
+        for hook in hooks:
+            try:
+                result = hook(hass, self)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.error(
+                    "Plugin hook %s failed in %s: %s",
+                    getattr(hook, "__name__", repr(hook)),
+                    hook_point,
+                    err,
+                    exc_info=True,
+                )
 
 
 class HassEventLoopPolicy(asyncio.DefaultEventLoopPolicy):
@@ -243,6 +297,7 @@ async def setup_and_run_hass(runtime_config: RuntimeConfig) -> int:
     # threading._shutdown can deadlock forever
     threading._shutdown = deadlock_safe_shutdown  # type: ignore[attr-defined]  # noqa: SLF001
 
+    await runtime_config.async_run_hooks("before_run", hass)
     return await hass.async_run()
 
 
