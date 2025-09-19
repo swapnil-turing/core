@@ -279,20 +279,53 @@ def run(runtime_config: RuntimeConfig) -> int:
             loop.close()
 
 
-def _cancel_all_tasks_with_timeout(
-    loop: asyncio.AbstractEventLoop, timeout: int
+def _get_tasks_to_cancel(loop: asyncio.AbstractEventLoop) -> set[asyncio.Task]:
+    """Get all tasks that should be cancelled from the event loop.
+
+    Args:
+        loop: The event loop to get tasks from.
+
+    Returns:
+        Set of tasks to cancel, or empty set if no tasks found.
+    """
+    return asyncio.all_tasks(loop)
+
+
+def _cancel_tasks(tasks: set[asyncio.Task], cancel_message: str) -> None:
+    """Cancel all tasks in the given set.
+
+    Args:
+        tasks: Set of tasks to cancel.
+        cancel_message: Message to pass to task.cancel().
+    """
+    for task in tasks:
+        task.cancel(cancel_message)
+
+
+def _wait_for_tasks_completion(
+    loop: asyncio.AbstractEventLoop, tasks: set[asyncio.Task], timeout: int
 ) -> None:
-    """Adapted _cancel_all_tasks from python 3.9 with a timeout."""
-    to_cancel = asyncio.all_tasks(loop)
-    if not to_cancel:
-        return
+    """Wait for tasks to complete with a timeout.
 
-    for task in to_cancel:
-        task.cancel("Final process shutdown")
+    Args:
+        loop: The event loop to run the wait on.
+        tasks: Set of tasks to wait for.
+        timeout: Maximum time to wait in seconds.
+    """
+    if tasks:
+        loop.run_until_complete(asyncio.wait(tasks, timeout=timeout))
 
-    loop.run_until_complete(asyncio.wait(to_cancel, timeout=timeout))
 
-    for task in to_cancel:
+def _handle_task_results(
+    loop: asyncio.AbstractEventLoop, tasks: set[asyncio.Task]
+) -> None:
+    """Handle the results of cancelled tasks, logging warnings and exceptions.
+
+    Args:
+        loop: The event loop to use for exception handling.
+        tasks: Set of tasks to process results for.
+    """
+    for task in tasks:
         if task.cancelled():
             continue
         if not task.done():
@@ -309,3 +342,16 @@ def _cancel_all_tasks_with_timeout(
                     "task": task,
                 }
             )
+
+
+def _cancel_all_tasks_with_timeout(
+    loop: asyncio.AbstractEventLoop, timeout: int
+) -> None:
+    """Adapted _cancel_all_tasks from python 3.9 with a timeout."""
+    to_cancel = _get_tasks_to_cancel(loop)
+    if not to_cancel:
+        return
+
+    _cancel_tasks(to_cancel, "Final process shutdown")
+    _wait_for_tasks_completion(loop, to_cancel, timeout)
+    _handle_task_results(loop, to_cancel)
