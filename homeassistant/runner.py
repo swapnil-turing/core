@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Generator
+from collections.abc import Callable, Coroutine, Generator
 from contextlib import contextmanager
 import dataclasses
 from datetime import datetime
@@ -19,7 +19,7 @@ import threading
 import time
 from time import monotonic
 import traceback
-from typing import Any
+from typing import Any, TypedDict
 
 import packaging.tags
 
@@ -49,6 +49,52 @@ LOCK_FILE_NAME = ".ha_run.lock"
 LOCK_FILE_VERSION = 1  # Increment if format changes
 
 _LOGGER = logging.getLogger(__name__)
+
+
+# Plugin hook types
+PluginHook = Callable[[Any], Coroutine[Any, Any, None] | None]
+PluginHooks = dict[str, list[PluginHook]]
+
+
+class PluginHookEvent:
+    """Constants for plugin hook events during startup."""
+
+    PRE_BOOTSTRAP = "pre_bootstrap"
+    POST_BOOTSTRAP = "post_bootstrap"
+    PRE_CORE_SETUP = "pre_core_setup"
+    POST_CORE_SETUP = "post_core_setup"
+    PRE_INTEGRATION_SETUP = "pre_integration_setup"
+    POST_INTEGRATION_SETUP = "post_integration_setup"
+    PRE_START = "pre_start"
+    POST_START = "post_start"
+
+
+class PluginHookManager:
+    """Manager for plugin hooks during Home Assistant startup."""
+
+    def __init__(self, hooks: PluginHooks) -> None:
+        """Initialize the plugin hook manager."""
+        self.hooks = hooks
+
+    async def execute_hooks(self, event: str, context: Any) -> None:
+        """Execute all hooks for a given event."""
+        if event not in self.hooks:
+            return
+
+        _LOGGER.debug("Executing %d plugin hooks for event: %s", len(self.hooks[event]), event)
+
+        # Execute hooks concurrently
+        tasks = []
+        for hook in self.hooks[event]:
+            try:
+                result = hook(context)
+                if result is not None:
+                    tasks.append(result)
+            except Exception:
+                _LOGGER.exception("Error executing plugin hook for event: %s", event)
+
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @dataclasses.dataclass
@@ -171,6 +217,9 @@ class RuntimeConfig:
 
     safe_mode: bool = False
 
+    # Plugin hooks for startup customization
+    startup_hooks: PluginHooks = dataclasses.field(default_factory=dict)
+
 
 class HassEventLoopPolicy(asyncio.DefaultEventLoopPolicy):
     """Event loop policy for Home Assistant."""
@@ -235,13 +284,28 @@ def _async_loop_exception_handler(_: Any, context: dict[str, Any]) -> None:
 
 async def setup_and_run_hass(runtime_config: RuntimeConfig) -> int:
     """Set up Home Assistant and run."""
+    # Initialize plugin hook manager
+    hook_manager = PluginHookManager(runtime_config.startup_hooks)
+
+    # Execute pre-bootstrap hooks
+    await hook_manager.execute_hooks(PluginHookEvent.PRE_BOOTSTRAP, runtime_config)
+
     hass = await bootstrap.async_setup_hass(runtime_config)
 
     if hass is None:
         return 1
 
+    # Set runtime config on hass for plugin hooks
+    hass.set_runtime_config(runtime_config)
+
+    # Execute post-bootstrap hooks
+    await hook_manager.execute_hooks(PluginHookEvent.POST_BOOTSTRAP, hass)
+
     # threading._shutdown can deadlock forever
     threading._shutdown = deadlock_safe_shutdown  # type: ignore[attr-defined]  # noqa: SLF001
+
+    # Execute pre-start hooks
+    await hook_manager.execute_hooks(PluginHookEvent.PRE_START, hass)
 
     return await hass.async_run()
 

@@ -423,6 +423,26 @@ class HomeAssistant:
         _hass.hass = hass
         return hass
 
+    def __init__(self, config_dir: str) -> None:
+        """Initialize new Home Assistant object."""
+        # This is a dictionary that any component can store any data on.
+        self.data = HassDict()
+        self.loop = asyncio.get_running_loop()
+        self._tasks: set[asyncio.Future[Any]] = set()
+        self._background_tasks: set[asyncio.Future[Any]] = set()
+        self.bus = EventBus(self)
+        self.services = ServiceRegistry(self)
+        self.states = StateMachine(self.bus, self.loop)
+        self.config = Config(self, config_dir)
+        self.config.async_initialize()
+        self.state: CoreState = CoreState.not_running
+        self.exit_code: int = 0
+        # If not None, use to signal end-of-loop
+        self._stopped: asyncio.Event | None = None
+        # Timeout handler for Core/Helper namespace
+        self.timeout: TimeoutManager = TimeoutManager()
+        self._stop_future: concurrent.futures.Future[None] | None = None
+
     def __repr__(self) -> str:
         """Return the representation."""
         return f"<HomeAssistant {self.state}>"
@@ -453,6 +473,12 @@ class HomeAssistant:
             max_workers=1, thread_name_prefix="ImportExecutor"
         )
         self.loop_thread_id = self.loop._thread_id  # type: ignore[attr-defined] # noqa: SLF001
+        # Runtime config for plugin hooks
+        self._runtime_config: Any | None = None
+
+    def set_runtime_config(self, runtime_config: Any) -> None:
+        """Set the runtime config for plugin hooks."""
+        self._runtime_config = runtime_config
 
     def verify_event_loop_thread(self, what: str) -> None:
         """Report and raise if we are not running in the event loop thread."""
@@ -536,6 +562,12 @@ class HomeAssistant:
         """
         _LOGGER.info("Starting Home Assistant %s", __version__)
 
+        # Execute pre-start hooks if available
+        if self._runtime_config and hasattr(self._runtime_config, 'startup_hooks'):
+            from .runner import PluginHookEvent, PluginHookManager
+            hook_manager = PluginHookManager(self._runtime_config.startup_hooks)
+            await hook_manager.execute_hooks(PluginHookEvent.PRE_START, self)
+
         self.set_state(CoreState.starting)
         self.bus.async_fire_internal(EVENT_CORE_CONFIG_UPDATE)
         self.bus.async_fire_internal(EVENT_HOMEASSISTANT_START)
@@ -573,6 +605,12 @@ class HomeAssistant:
         self.set_state(CoreState.running)
         self.bus.async_fire_internal(EVENT_CORE_CONFIG_UPDATE)
         self.bus.async_fire_internal(EVENT_HOMEASSISTANT_STARTED)
+
+        # Execute post-start hooks if available
+        if self._runtime_config and hasattr(self._runtime_config, 'startup_hooks'):
+            from .runner import PluginHookEvent, PluginHookManager
+            hook_manager = PluginHookManager(self._runtime_config.startup_hooks)
+            await hook_manager.execute_hooks(PluginHookEvent.POST_START, self)
 
     def add_job[*_Ts](
         self, target: Callable[[*_Ts], Any] | Coroutine[Any, Any, Any], *args: *_Ts

@@ -315,6 +315,12 @@ async def async_setup_hass(
 
     block_async_io.enable()
 
+    # Execute pre-core setup hooks if available
+    if hasattr(runtime_config, 'startup_hooks'):
+        from .runner import PluginHookEvent, PluginHookManager
+        hook_manager = PluginHookManager(runtime_config.startup_hooks)
+        await hook_manager.execute_hooks(PluginHookEvent.PRE_CORE_SETUP, hass)
+
     if not (recovery_mode := runtime_config.recovery_mode):
         config_dict = None
         basic_setup_success = False
@@ -376,6 +382,12 @@ async def async_setup_hass(
             hass.config.external_url = old_config.external_url
             # Setup loader cache after the config dir has been set
             loader.async_setup(hass)
+
+    # Execute post-core setup hooks if available
+    if hasattr(runtime_config, 'startup_hooks'):
+        from .runner import PluginHookEvent, PluginHookManager
+        hook_manager = PluginHookManager(runtime_config.startup_hooks)
+        await hook_manager.execute_hooks(PluginHookEvent.POST_CORE_SETUP, hass)
 
     if recovery_mode:
         _LOGGER.info("Starting in recovery mode")
