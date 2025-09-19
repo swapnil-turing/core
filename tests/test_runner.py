@@ -434,3 +434,109 @@ def test_ensure_single_execution_sequential_runs(tmp_path: Path) -> None:
 
     # Lock file should still exist after second run (not unlinked)
     assert lock_file_path.exists()
+
+
+
+@pytest.mark.no_fail_on_log_exception
+async def test_async_loop_exception_handler_basic_with_exception(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It should log message and task with exception info when provided."""
+    import logging
+    import traceback
+
+    caplog.set_level(logging.ERROR, logger="homeassistant")
+
+    # Create an exception with a traceback
+    try:
+        raise ValueError("boom")
+    except ValueError as err:  # noqa: TRY201
+        context = {
+            "message": "test message",
+            "task": "Task-1",
+            "exception": err,
+        }
+        runner._async_loop_exception_handler(hass.loop, context)
+
+    assert "Error doing job: test message (Task-1)" in caplog.text
+    # exc_info should be included in log output
+    assert "ValueError: boom" in caplog.text
+
+
+@pytest.mark.no_fail_on_log_exception
+async def test_async_loop_exception_handler_with_source_traceback(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It should include formatted source traceback when present."""
+    import logging
+    import traceback
+
+    caplog.set_level(logging.ERROR, logger="homeassistant")
+
+    frames = [
+        traceback.FrameSummary("my_file.py", 123, "my_func", line="do_something")
+    ]
+    context = {
+        "message": "foo",
+        "task": "Task-2",
+        "exception": ValueError("err"),
+        "source_traceback": frames,
+    }
+
+    runner._async_loop_exception_handler(hass.loop, context)
+
+    assert "Error doing job: foo (Task-2):" in caplog.text
+    # The formatted stack should include our file and function
+    assert "my_file.py" in caplog.text
+    assert "my_func" in caplog.text
+    # exc_info should still be present
+    assert "ValueError: err" in caplog.text
+
+
+@pytest.mark.no_fail_on_log_exception
+async def test_async_loop_exception_handler_without_exception(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It should log without traceback when no exception is provided."""
+    import logging
+
+    caplog.set_level(logging.ERROR, logger="homeassistant")
+
+    context = {
+        "message": "no-exc message",
+        "task": "Task-3",
+    }
+
+    runner._async_loop_exception_handler(hass.loop, context)
+
+    assert "Error doing job: no-exc message (Task-3)" in caplog.text
+    # No exception info should appear
+    assert "Traceback (most recent call last)" not in caplog.text
+
+
+@pytest.mark.no_fail_on_log_exception
+async def test_async_loop_exception_handler_source_traceback_no_exception(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It should include stack summary even if no exception is provided."""
+    import logging
+    import traceback
+
+    caplog.set_level(logging.ERROR, logger="homeassistant")
+
+    frames = [
+        traceback.FrameSummary("another_file.py", 50, "another_func", line="line")
+    ]
+    context = {
+        "message": "only stack",
+        "task": "Task-4",
+        "source_traceback": frames,
+    }
+
+    runner._async_loop_exception_handler(hass.loop, context)
+
+    assert "Error doing job: only stack (Task-4):" in caplog.text
+    assert "another_file.py" in caplog.text
+    assert "another_func" in caplog.text
+    # No exception info should appear
+    assert "ValueError" not in caplog.text
