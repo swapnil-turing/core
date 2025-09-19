@@ -7,6 +7,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 import dataclasses
 from datetime import datetime
+import enum
 import fcntl
 from io import TextIOWrapper
 import json
@@ -51,18 +52,27 @@ LOCK_FILE_VERSION = 1  # Increment if format changes
 _LOGGER = logging.getLogger(__name__)
 
 
+class InstanceMode(enum.StrEnum):
+    """Instance execution mode."""
+
+    READ_ONLY = "read"
+    WRITE_ACCESS = "write"
+
+
 @dataclasses.dataclass
 class SingleExecutionLock:
     """Context object for single execution lock."""
 
     exit_code: int | None = None
+    instance_mode: InstanceMode = InstanceMode.WRITE_ACCESS
 
 
-def _write_lock_info(lock_file: TextIOWrapper) -> None:
+def _write_lock_info(lock_file: TextIOWrapper, instance_mode: InstanceMode) -> None:
     """Write current instance information to the lock file.
 
     Args:
         lock_file: The open lock file handle.
+        instance_mode: The execution mode of this instance.
     """
     lock_file.seek(0)
     lock_file.truncate()
@@ -72,18 +82,24 @@ def _write_lock_info(lock_file: TextIOWrapper) -> None:
         "version": LOCK_FILE_VERSION,
         "ha_version": __version__,
         "start_ts": time.time(),
+        "mode": instance_mode.value,
     }
     json.dump(instance_info, lock_file)
     lock_file.flush()
 
 
-def _report_existing_instance(lock_file_path: Path, config_dir: str) -> None:
+def _report_existing_instance(lock_file_path: Path, config_dir: str, requested_mode: InstanceMode) -> None:
     """Report that another instance is already running.
 
     Attempts to read the lock file to provide details about the running instance.
+    Provides different messages based on the requested mode and existing instance modes.
     """
     error_msg: list[str] = []
-    error_msg.append("Error: Another Home Assistant instance is already running!")
+
+    if requested_mode == InstanceMode.READ_ONLY:
+        error_msg.append("Error: Cannot start read-only Home Assistant instance!")
+    else:
+        error_msg.append("Error: Another Home Assistant instance is already running!")
 
     # Try to read information about the existing instance
     try:
@@ -102,6 +118,21 @@ def _report_existing_instance(lock_file_path: Path, config_dir: str) -> None:
                 error_msg.append(f"  PID: {existing_info['pid']}")
                 error_msg.append(f"  Version: {existing_info['ha_version']}")
                 error_msg.append(f"  Started: {start_time}")
+
+                # Check if we can determine the mode of existing instances
+                existing_mode = existing_info.get("mode", "write")  # Default to write for backwards compatibility
+                existing_mode_enum = InstanceMode(existing_mode) if existing_mode in [m.value for m in InstanceMode] else InstanceMode.WRITE_ACCESS
+                error_msg.append(f"  Mode: {'Read-only' if existing_mode_enum == InstanceMode.READ_ONLY else 'Write-access'}")
+
+                # Provide specific guidance based on the conflict
+                if requested_mode == InstanceMode.READ_ONLY and existing_mode_enum == InstanceMode.WRITE_ACCESS:
+                    error_msg.append("")
+                    error_msg.append("A write-access instance is running. Read-only instances cannot start")
+                    error_msg.append("while a write-access instance is active to prevent data corruption.")
+                elif requested_mode == InstanceMode.WRITE_ACCESS and existing_mode_enum == InstanceMode.READ_ONLY:
+                    error_msg.append("")
+                    error_msg.append("Note: The existing instance is running in read-only mode.")
+                    error_msg.append("However, only one write-access instance can run at a time.")
             else:
                 error_msg.append("  Unable to read lock file details.")
     except (json.JSONDecodeError, OSError) as ex:
@@ -109,41 +140,62 @@ def _report_existing_instance(lock_file_path: Path, config_dir: str) -> None:
 
     error_msg.append(f"  Config directory: {config_dir}")
     error_msg.append("")
-    error_msg.append("Please stop the existing instance before starting a new one.")
+
+    if requested_mode == InstanceMode.WRITE_ACCESS:
+        error_msg.append("Please stop the existing instance before starting a new one.")
+    else:
+        error_msg.append("Please wait for the write-access instance to finish before starting a read-only instance.")
 
     for line in error_msg:
+        print(line, file=sys.stderr)  # noqa: T201
         print(line, file=sys.stderr)  # noqa: T201
 
 
 @contextmanager
-def ensure_single_execution(config_dir: str) -> Generator[SingleExecutionLock]:
+def ensure_single_execution(config_dir: str, mode: InstanceMode = InstanceMode.WRITE_ACCESS) -> Generator[SingleExecutionLock]:
     """Ensure only one Home Assistant instance runs per config directory.
 
     Uses file locking to prevent multiple instances from running with the
     same configuration directory, which can cause data corruption.
 
-    Returns a context object with exit_code attribute that will be set
-    if another instance is already running.
+    For read-only mode (mode='read'): Multiple read-only instances can run
+    simultaneously, but they cannot run while a write-access instance is active.
+
+    For write-access mode (mode='write'): Only one write-access instance can
+    run at a time, and no read-only instances can run concurrently.
+
+    Args:
+        config_dir: The configuration directory path.
+        mode: The execution mode - 'read' for read-only observer, 'write' for normal operation.
+
+    Returns:
+        A context object with exit_code attribute that will be set
+        if another instance is already running.
     """
     lock_file_path = Path(config_dir) / LOCK_FILE_NAME
-    lock_context = SingleExecutionLock()
+    lock_context = SingleExecutionLock(instance_mode=mode)
 
     # Open with 'a+' mode to avoid truncating existing content
     # This allows us to read existing content if lock fails
     with open(lock_file_path, "a+", encoding="utf-8") as lock_file:
-        # Try to acquire an exclusive, non-blocking lock
-        # This will raise BlockingIOError if lock is already held
+        # Determine lock type based on mode
+        # Read-only instances use shared locks (LOCK_SH)
+        # Write-access instances use exclusive locks (LOCK_EX)
+        lock_type = fcntl.LOCK_SH if mode == InstanceMode.READ_ONLY else fcntl.LOCK_EX
+
         try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Try to acquire the lock (shared for read-only, exclusive for write-access)
+            # This will raise BlockingIOError if lock is already held
+            fcntl.flock(lock_file.fileno(), lock_type | fcntl.LOCK_NB)
         except BlockingIOError:
             # Another instance is already running
-            _report_existing_instance(lock_file_path, config_dir)
+            _report_existing_instance(lock_file_path, config_dir, mode)
             lock_context.exit_code = 1
             yield lock_context
             return  # Exit early since we couldn't get the lock
 
         # If we got the lock (no exception), write our instance info
-        _write_lock_info(lock_file)
+        _write_lock_info(lock_file, mode)
 
         # Yield the context - lock will be released when the with statement closes the file
         # IMPORTANT: We don't unlink the file to avoid races where multiple processes

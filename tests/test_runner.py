@@ -434,3 +434,141 @@ def test_ensure_single_execution_sequential_runs(tmp_path: Path) -> None:
 
     # Lock file should still exist after second run (not unlinked)
     assert lock_file_path.exists()
+
+
+def test_ensure_single_execution_read_only_success(tmp_path: Path) -> None:
+    """Test successful read-only instance execution."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    with runner.ensure_single_execution(config_dir, runner.InstanceMode.READ_ONLY) as lock:
+        assert lock.exit_code is None
+        assert lock.instance_mode == runner.InstanceMode.READ_ONLY
+        assert lock_file_path.exists()
+
+        with open(lock_file_path, encoding="utf-8") as f:
+            data = json.load(f)
+            assert data["pid"] == os.getpid()
+            assert data["version"] == runner.LOCK_FILE_VERSION
+            assert data["ha_version"] == __version__
+            assert "start_ts" in data
+            assert isinstance(data["start_ts"], float)
+            assert data["mode"] == "read"
+
+    # Lock file should still exist after context exit (we don't unlink to avoid races)
+    assert lock_file_path.exists()
+
+
+def test_ensure_single_execution_multiple_read_only_instances(tmp_path: Path) -> None:
+    """Test that multiple read-only instances can run simultaneously."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # Start first read-only instance
+    with runner.ensure_single_execution(config_dir, runner.InstanceMode.READ_ONLY) as lock1:
+        assert lock1.exit_code is None
+        assert lock1.instance_mode == runner.InstanceMode.READ_ONLY
+
+        # Start second read-only instance while first is still running
+        with runner.ensure_single_execution(config_dir, runner.InstanceMode.READ_ONLY) as lock2:
+            assert lock2.exit_code is None
+            assert lock2.instance_mode == runner.InstanceMode.READ_ONLY
+
+            # Both instances should be able to run simultaneously
+            assert lock_file_path.exists()
+
+            # Verify the lock file contains info from the most recent instance
+            with open(lock_file_path, encoding="utf-8") as f:
+                data = json.load(f)
+                assert data["mode"] == "read"
+
+
+def test_ensure_single_execution_read_only_blocked_by_write(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    """Test that read-only instances are blocked when a write-access instance is running."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # Create and lock the file to simulate a write-access instance
+    with open(lock_file_path, "w+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        instance_info = {
+            "pid": 12345,
+            "version": 1,
+            "ha_version": "2025.1.0",
+            "start_ts": time.time() - 3600,  # Started 1 hour ago
+            "mode": "write",
+        }
+        json.dump(instance_info, lock_file)
+        lock_file.flush()
+
+        # Try to start a read-only instance (should be blocked)
+        with runner.ensure_single_execution(config_dir, runner.InstanceMode.READ_ONLY) as lock:
+            assert lock.exit_code == 1
+            assert lock.instance_mode == runner.InstanceMode.READ_ONLY
+
+        # Check error output for read-specific message
+        captured = capfd.readouterr()
+        assert "Cannot start read-only Home Assistant instance!" in captured.err
+        assert "A write-access instance is running" in captured.err
+        assert "Read-only instances cannot start" in captured.err
+
+
+def test_ensure_single_execution_write_blocked_by_read_only(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    """Test that write-access instances are blocked when read-only instances are running."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # Create and lock the file with a shared lock to simulate a read-only instance
+    with open(lock_file_path, "w+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+        instance_info = {
+            "pid": 12345,
+            "version": 1,
+            "ha_version": "2025.1.0",
+            "start_ts": time.time() - 3600,  # Started 1 hour ago
+            "mode": "read",
+        }
+        json.dump(instance_info, lock_file)
+        lock_file.flush()
+
+        # Try to start a write-access instance (should be blocked)
+        with runner.ensure_single_execution(config_dir, runner.InstanceMode.WRITE_ACCESS) as lock:
+            assert lock.exit_code == 1
+            assert lock.instance_mode == runner.InstanceMode.WRITE_ACCESS
+
+        # Check error output
+        captured = capfd.readouterr()
+        assert "Another Home Assistant instance is already running!" in captured.err
+        assert "Note: The existing instance is running in read-only mode." in captured.err
+
+
+def test_ensure_single_execution_mixed_modes_sequential(tmp_path: Path) -> None:
+    """Test that read-only and write-access instances can run sequentially."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # First run: read-only instance
+    with runner.ensure_single_execution(config_dir, runner.InstanceMode.READ_ONLY) as lock1:
+        assert lock1.exit_code is None
+        assert lock1.instance_mode == runner.InstanceMode.READ_ONLY
+        assert lock_file_path.exists()
+
+    # Second run: write-access instance (should work after read-only finishes)
+    with runner.ensure_single_execution(config_dir, runner.InstanceMode.WRITE_ACCESS) as lock2:
+        assert lock2.exit_code is None
+        assert lock2.instance_mode == runner.InstanceMode.WRITE_ACCESS
+
+        # Verify the lock file contains info from the write-access instance
+        with open(lock_file_path, encoding="utf-8") as f:
+            data = json.load(f)
+            assert data["mode"] == "write"
+
+
+def test_instance_mode_enum_values() -> None:
+    """Test that InstanceMode enum has correct values."""
+    assert runner.InstanceMode.READ_ONLY.value == "read"
+    assert runner.InstanceMode.WRITE_ACCESS.value == "write"
+    assert str(runner.InstanceMode.READ_ONLY) == "read"
+    assert str(runner.InstanceMode.WRITE_ACCESS) == "write"

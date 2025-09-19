@@ -99,6 +99,11 @@ def get_arguments() -> argparse.Namespace:
         help="Start Home Assistant in recovery mode",
     )
     parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Start Home Assistant in read-only observer mode (multiple instances allowed)",
+    )
+    parser.add_argument(
         "--debug", action="store_true", help="Start Home Assistant in debug mode"
     )
     parser.add_argument(
@@ -187,8 +192,11 @@ def main() -> int:
 
     from . import config, runner  # noqa: PLC0415
 
+    # Determine instance mode based on command line arguments
+    instance_mode = runner.InstanceMode.READ_ONLY if args.read_only else runner.InstanceMode.WRITE_ACCESS
+
     # Ensure only one instance runs per config directory
-    with runner.ensure_single_execution(config_dir) as single_execution_lock:
+    with runner.ensure_single_execution(config_dir, instance_mode) as single_execution_lock:
         # Check if another instance is already running
         if single_execution_lock.exit_code is not None:
             return single_execution_lock.exit_code
