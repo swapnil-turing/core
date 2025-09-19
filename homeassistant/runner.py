@@ -282,7 +282,20 @@ def run(runtime_config: RuntimeConfig) -> int:
 def _cancel_all_tasks_with_timeout(
     loop: asyncio.AbstractEventLoop, timeout: int
 ) -> None:
-    """Adapted _cancel_all_tasks from python 3.9 with a timeout."""
+    """Cancel all tasks on the loop, but bound the wait with a timeout.
+
+    This is adapted from asyncio.runners._cancel_all_tasks (CPython 3.9) with
+    the following differences to make final shutdown bounded and observable:
+    - Uses asyncio.wait(..., timeout=timeout) instead of waiting indefinitely,
+      so the event loop teardown cannot hang forever.
+    - Attaches a descriptive cancellation message ("Final process shutdown")
+      to every task we cancel.
+    - Logs a warning for any task still pending after the timeout.
+
+    Exception handling mirrors the stdlib behavior: if a task finishes with an
+    exception (i.e. is done and not cancelled), it is reported via
+    loop.call_exception_handler.
+    """
     to_cancel = asyncio.all_tasks(loop)
     if not to_cancel:
         return
