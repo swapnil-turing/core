@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Iterator
 import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -434,3 +435,265 @@ def test_ensure_single_execution_sequential_runs(tmp_path: Path) -> None:
 
     # Lock file should still exist after second run (not unlinked)
     assert lock_file_path.exists()
+
+
+def test_async_loop_exception_handler_with_exception_and_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test _async_loop_exception_handler with exception and source traceback."""
+    # Create a mock context with exception and source traceback
+    exception = ValueError("Test exception")
+    source_traceback = [
+        ("file1.py", 10, "function1", "line1"),
+        ("file2.py", 20, "function2", "line2"),
+    ]
+
+    context = {
+        "message": "Test error message",
+        "task": "TestTask",
+        "exception": exception,
+        "source_traceback": source_traceback,
+    }
+
+    with caplog.at_level(logging.ERROR):
+        runner._async_loop_exception_handler(None, context)
+
+    # Verify the log message includes exception info and traceback
+    assert "Error doing job: Test error message (TestTask):" in caplog.text
+    assert "File \"file1.py\", line 10, in function1" in caplog.text
+    assert "line1" in caplog.text
+    assert "File \"file2.py\", line 20, in function2" in caplog.text
+    assert "line2" in caplog.text
+    # Should include exception info
+    assert "ValueError: Test exception" in caplog.text
+
+
+def test_async_loop_exception_handler_with_exception_no_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test _async_loop_exception_handler with exception but no source traceback."""
+    # Create a mock context with exception but no source traceback
+    exception = RuntimeError("Test runtime error")
+
+    context = {
+        "message": "Runtime error occurred",
+        "task": "AsyncTask",
+        "exception": exception,
+    }
+
+    with caplog.at_level(logging.ERROR):
+        runner._async_loop_exception_handler(None, context)
+
+    # Verify the log message includes exception info but no traceback
+    assert "Error doing job: Runtime error occurred (AsyncTask)" in caplog.text
+    # Should include exception info
+    assert "RuntimeError: Test runtime error" in caplog.text
+    # Should not have traceback lines
+    assert "File \"" not in caplog.text
+
+
+def test_async_loop_exception_handler_no_exception_with_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test _async_loop_exception_handler with source traceback but no exception."""
+    source_traceback = [
+        ("module.py", 5, "test_func", "test_line"),
+    ]
+
+    context = {
+        "message": "Task failed",
+        "task": "BackgroundTask",
+        "source_traceback": source_traceback,
+    }
+
+    with caplog.at_level(logging.ERROR):
+        runner._async_loop_exception_handler(None, context)
+
+    # Verify the log message includes traceback but no exception info
+    assert "Error doing job: Task failed (BackgroundTask):" in caplog.text
+    assert "File \"module.py\", line 5, in test_func" in caplog.text
+    assert "test_line" in caplog.text
+    # Should not have exception info
+    assert "Traceback" not in caplog.text
+
+
+def test_async_loop_exception_handler_minimal_context(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test _async_loop_exception_handler with minimal context (only message and task)."""
+    context = {
+        "message": "Simple error",
+        "task": "SimpleTask",
+    }
+
+    with caplog.at_level(logging.ERROR):
+        runner._async_loop_exception_handler(None, context)
+
+    # Verify the simple log message
+    assert "Error doing job: Simple error (SimpleTask)" in caplog.text
+    # Should not have traceback or exception info
+    assert "File \"" not in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_async_loop_exception_handler_missing_task(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test _async_loop_exception_handler when task is missing from context."""
+    exception = TypeError("Test type error")
+
+    context = {
+        "message": "Error without task",
+        "exception": exception,
+    }
+
+    with caplog.at_level(logging.ERROR):
+        runner._async_loop_exception_handler(None, context)
+
+    # Should handle missing task gracefully (None)
+    assert "Error doing job: Error without task (None)" in caplog.text
+    assert "TypeError: Test type error" in caplog.text
+
+
+def test_async_loop_exception_handler_empty_context() -> None:
+    """Test _async_loop_exception_handler with empty context."""
+    context = {}
+
+    # Should raise KeyError for missing required 'message' key
+    try:
+        runner._async_loop_exception_handler(None, context)
+        assert False, "Expected KeyError for missing 'message' key"
+    except KeyError as e:
+        # This is the expected behavior - the function requires 'message' key
+        assert "message" in str(e)
+
+
+def test_async_loop_exception_handler_with_exception_and_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test _async_loop_exception_handler with exception and source traceback."""
+    # Create a mock context with exception and source traceback
+    exception = ValueError("Test exception")
+    source_traceback = [
+        ("file1.py", 10, "function1", "line1"),
+        ("file2.py", 20, "function2", "line2"),
+    ]
+
+    context = {
+        "message": "Test error message",
+        "task": "TestTask",
+        "exception": exception,
+        "source_traceback": source_traceback,
+    }
+
+    with caplog.at_level(logging.ERROR):
+        runner._async_loop_exception_handler(None, context)
+
+    # Verify the log message includes exception info and traceback
+    assert "Error doing job: Test error message (TestTask):" in caplog.text
+    assert "File \"file1.py\", line 10, in function1" in caplog.text
+    assert "line1" in caplog.text
+    assert "File \"file2.py\", line 20, in function2" in caplog.text
+    assert "line2" in caplog.text
+    # Should include exception info
+    assert "ValueError: Test exception" in caplog.text
+
+
+def test_async_loop_exception_handler_with_exception_no_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test _async_loop_exception_handler with exception but no source traceback."""
+    # Create a mock context with exception but no source traceback
+    exception = RuntimeError("Test runtime error")
+
+    context = {
+        "message": "Runtime error occurred",
+        "task": "AsyncTask",
+        "exception": exception,
+    }
+
+    with caplog.at_level(logging.ERROR):
+        runner._async_loop_exception_handler(None, context)
+
+    # Verify the log message includes exception info but no traceback
+    assert "Error doing job: Runtime error occurred (AsyncTask)" in caplog.text
+    # Should include exception info
+    assert "RuntimeError: Test runtime error" in caplog.text
+    # Should not have traceback lines
+    assert "File \"" not in caplog.text
+
+
+def test_async_loop_exception_handler_no_exception_with_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test _async_loop_exception_handler with source traceback but no exception."""
+    source_traceback = [
+        ("module.py", 5, "test_func", "test_line"),
+    ]
+
+    context = {
+        "message": "Task failed",
+        "task": "BackgroundTask",
+        "source_traceback": source_traceback,
+    }
+
+    with caplog.at_level(logging.ERROR):
+        runner._async_loop_exception_handler(None, context)
+
+    # Verify the log message includes traceback but no exception info
+    assert "Error doing job: Task failed (BackgroundTask):" in caplog.text
+    assert "File \"module.py\", line 5, in test_func" in caplog.text
+    assert "test_line" in caplog.text
+    # Should not have exception info
+    assert "Traceback" not in caplog.text
+
+
+def test_async_loop_exception_handler_minimal_context(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test _async_loop_exception_handler with minimal context (only message and task)."""
+    context = {
+        "message": "Simple error",
+        "task": "SimpleTask",
+    }
+
+    with caplog.at_level(logging.ERROR):
+        runner._async_loop_exception_handler(None, context)
+
+    # Verify the simple log message
+    assert "Error doing job: Simple error (SimpleTask)" in caplog.text
+    # Should not have traceback or exception info
+    assert "File \"" not in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_async_loop_exception_handler_missing_task(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test _async_loop_exception_handler when task is missing from context."""
+    exception = TypeError("Test type error")
+
+    context = {
+        "message": "Error without task",
+        "exception": exception,
+    }
+
+    with caplog.at_level(logging.ERROR):
+        runner._async_loop_exception_handler(None, context)
+
+    # Should handle missing task gracefully (None)
+    assert "Error doing job: Error without task (None)" in caplog.text
+    assert "TypeError: Test type error" in caplog.text
+
+
+def test_async_loop_exception_handler_empty_context() -> None:
+    """Test _async_loop_exception_handler with empty context."""
+    context = {}
+
+    # Should raise KeyError for missing required 'message' key
+    try:
+        runner._async_loop_exception_handler(None, context)
+        assert False, "Expected KeyError for missing 'message' key"
+    except KeyError as e:
+        # This is the expected behavior - the function requires 'message' key
+        assert "message" in str(e)
