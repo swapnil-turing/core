@@ -19,7 +19,7 @@ import threading
 import time
 from time import monotonic
 import traceback
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import packaging.tags
 
@@ -259,22 +259,43 @@ def _enable_posix_spawn() -> None:
     subprocess._USE_POSIX_SPAWN = "musllinux" in tag.platform  # type: ignore[misc]  # noqa: SLF001
 
 
-def run(runtime_config: RuntimeConfig) -> int:
-    """Run Home Assistant."""
+
+def run_orchestrated(coro_factory: Callable[[], Awaitable[int]], *, debug: bool) -> int:
+    """Orchestrate event loop lifecycle and run the given coroutine.
+
+    This function is independent of runtime configuration parsing and only
+    manages process/runtime concerns (event loop policy, loop lifecycle,
+    graceful task cancellation).
+    """
     _enable_posix_spawn()
     set_open_file_descriptor_limit()
-    asyncio.set_event_loop_policy(HassEventLoopPolicy(runtime_config.debug))
+    asyncio.set_event_loop_policy(HassEventLoopPolicy(debug))
+
     # Backport of cpython 3.9 asyncio.run with a _cancel_all_tasks that times out
     loop = asyncio.new_event_loop()
     try:
         asyncio.set_event_loop(loop)
-        return loop.run_until_complete(setup_and_run_hass(runtime_config))
+        return loop.run_until_complete(coro_factory())
     finally:
         try:
             _cancel_all_tasks_with_timeout(loop, TASK_CANCELATION_TIMEOUT)
             loop.run_until_complete(loop.shutdown_asyncgens())
             loop.run_until_complete(loop.shutdown_default_executor())
         finally:
+            asyncio.set_event_loop(None)
+            loop.close()
+
+
+def run(runtime_config: RuntimeConfig) -> int:
+    """Run Home Assistant with a parsed runtime configuration.
+
+    This wrapper keeps configuration concerns separate from orchestration by
+    delegating to run_orchestrated.
+    """
+    return run_orchestrated(
+        lambda: setup_and_run_hass(runtime_config),
+        debug=runtime_config.debug,
+    )
             asyncio.set_event_loop(None)
             loop.close()
 
