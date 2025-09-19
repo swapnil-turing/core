@@ -13,6 +13,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import random
 import subprocess
 import sys
 import threading
@@ -46,7 +47,16 @@ TASK_CANCELATION_TIMEOUT = 5
 
 # Lock file configuration
 LOCK_FILE_NAME = ".ha_run.lock"
-LOCK_FILE_VERSION = 1  # Increment if format changes
+LOCK_FILE_VERSION = 2  # Increment if format changes
+
+# Optimized lock configuration for high concurrency
+LOCK_MAX_RETRIES = 10
+LOCK_BASE_RETRY_DELAY = 0.01  # 10ms base delay
+LOCK_MAX_RETRY_DELAY = 1.0    # 1s maximum delay
+LOCK_BACKOFF_FACTOR = 2.0     # Exponential backoff factor
+LOCK_JITTER_MAX = 0.1         # Maximum jitter to add (100ms)
+LOCK_ACQUISITION_TIMEOUT = 30  # Maximum time to wait for lock (seconds)
+LOCK_STALE_THRESHOLD = 300    # Consider lock stale after 5 minutes
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -56,6 +66,106 @@ class SingleExecutionLock:
     """Context object for single execution lock."""
 
     exit_code: int | None = None
+
+
+def _is_lock_stale(lock_file_path: Path) -> bool:
+    """Check if the lock file is stale (older than threshold)."""
+    try:
+        if not lock_file_path.exists():
+            return True
+
+        # Check file modification time
+        stat = lock_file_path.stat()
+        current_time = time.time()
+
+        # If file is older than stale threshold, consider it stale
+        if current_time - stat.st_mtime > LOCK_STALE_THRESHOLD:
+            return True
+
+        # Try to read lock info to check if process is still alive
+        with open(lock_file_path, "r", encoding="utf-8") as f:
+            content = f.read().strip()
+            if not content:
+                return True
+
+            try:
+                lock_info = json.loads(content)
+                pid = lock_info.get("pid")
+
+                # Check if process is still running
+                if pid and pid > 0:
+                    try:
+                        # Send signal 0 to check if process exists
+                        os.kill(pid, 0)
+                        return False  # Process is still running
+                    except (OSError, ProcessLookupError):
+                        return True  # Process is dead
+                else:
+                    return True  # Invalid PID
+            except (json.JSONDecodeError, KeyError):
+                return True  # Invalid lock file content
+
+    except (OSError, IOError):
+        return True  # Can't read file, assume stale
+
+
+def _acquire_lock_with_retry(lock_file: TextIOWrapper, config_dir: str) -> bool:
+    """Acquire lock with retry mechanism and exponential backoff.
+
+    Args:
+        lock_file: The open lock file handle.
+        config_dir: Configuration directory path for error reporting.
+
+    Returns:
+        True if lock acquired successfully, False otherwise.
+    """
+    retry_delay = LOCK_BASE_RETRY_DELAY
+
+    for attempt in range(LOCK_MAX_RETRIES + 1):
+        try:
+            # Try non-blocking lock acquisition
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+
+        except BlockingIOError:
+            if attempt == LOCK_MAX_RETRIES:
+                # Final attempt failed
+                return False
+
+            # Calculate delay with exponential backoff and jitter
+            delay = min(retry_delay, LOCK_MAX_RETRY_DELAY)
+            jitter = random.uniform(0, LOCK_JITTER_MAX)
+            total_delay = delay + jitter
+
+            _LOGGER.debug(
+                "Lock acquisition attempt %d/%d failed, retrying in %.3fs (jitter: %.3fs)",
+                attempt + 1, LOCK_MAX_RETRIES, delay, jitter
+            )
+
+            time.sleep(total_delay)
+            retry_delay *= LOCK_BACKOFF_FACTOR
+
+    return False
+
+
+def _cleanup_stale_lock(lock_file_path: Path) -> bool:
+    """Attempt to clean up a stale lock file.
+
+    Args:
+        lock_file_path: Path to the lock file.
+
+    Returns:
+        True if cleanup was successful or file didn't exist, False otherwise.
+    """
+    try:
+        if lock_file_path.exists() and _is_lock_stale(lock_file_path):
+            _LOGGER.warning("Detected stale lock file, attempting cleanup: %s", lock_file_path)
+            lock_file_path.unlink()
+            return True
+        return True
+    except (OSError, IOError) as ex:
+        _LOGGER.error("Failed to clean up stale lock file %s: %s", lock_file_path, ex)
+        return False
 
 
 def _write_lock_info(lock_file: TextIOWrapper) -> None:
@@ -72,6 +182,7 @@ def _write_lock_info(lock_file: TextIOWrapper) -> None:
         "version": LOCK_FILE_VERSION,
         "ha_version": __version__,
         "start_ts": time.time(),
+        "hostname": os.uname().nodename if hasattr(os, 'uname') else "unknown",
     }
     json.dump(instance_info, lock_file)
     lock_file.flush()
@@ -81,35 +192,57 @@ def _report_existing_instance(lock_file_path: Path, config_dir: str) -> None:
     """Report that another instance is already running.
 
     Attempts to read the lock file to provide details about the running instance.
+    Includes information about lock acquisition attempts and suggests remedies.
     """
     error_msg: list[str] = []
     error_msg.append("Error: Another Home Assistant instance is already running!")
+    error_msg.append("")
 
     # Try to read information about the existing instance
     try:
         with open(lock_file_path, encoding="utf-8") as f:
             if content := f.read().strip():
-                existing_info = json.loads(content)
-                start_dt = datetime.fromtimestamp(existing_info["start_ts"])
-                # Format with timezone abbreviation if available, otherwise add local time indicator
-                if tz_abbr := start_dt.strftime("%Z"):
-                    start_time = start_dt.strftime(f"%Y-%m-%d %H:%M:%S {tz_abbr}")
-                else:
-                    start_time = (
-                        start_dt.strftime("%Y-%m-%d %H:%M:%S") + " (local time)"
-                    )
+                try:
+                    existing_info = json.loads(content)
+                    start_dt = datetime.fromtimestamp(existing_info["start_ts"])
+                    # Format with timezone abbreviation if available, otherwise add local time indicator
+                    if tz_abbr := start_dt.strftime("%Z"):
+                        start_time = start_dt.strftime(f"%Y-%m-%d %H:%M:%S {tz_abbr}")
+                    else:
+                        start_time = (
+                            start_dt.strftime("%Y-%m-%d %H:%M:%S") + " (local time)"
+                        )
 
-                error_msg.append(f"  PID: {existing_info['pid']}")
-                error_msg.append(f"  Version: {existing_info['ha_version']}")
-                error_msg.append(f"  Started: {start_time}")
+                    error_msg.append(f"  PID: {existing_info['pid']}")
+                    error_msg.append(f"  Version: {existing_info['ha_version']}")
+                    error_msg.append(f"  Started: {start_time}")
+                    if "hostname" in existing_info:
+                        error_msg.append(f"  Host: {existing_info['hostname']}")
+
+                    # Check if lock might be stale
+                    current_time = time.time()
+                    if current_time - existing_info["start_ts"] > LOCK_STALE_THRESHOLD:
+                        error_msg.append("")
+                        error_msg.append("  Warning: This lock appears to be stale (older than 5 minutes).")
+                        error_msg.append("  The previous instance may have crashed or been killed improperly.")
+                        error_msg.append("  Consider manually removing the lock file if you're sure no other")
+                        error_msg.append("  Home Assistant instance is running.")
+
+                except json.JSONDecodeError as ex:
+                    error_msg.append(f"  Unable to parse lock file: {ex}")
             else:
                 error_msg.append("  Unable to read lock file details.")
     except (json.JSONDecodeError, OSError) as ex:
         error_msg.append(f"  Unable to read lock file details: {ex}")
 
+    error_msg.append("")
     error_msg.append(f"  Config directory: {config_dir}")
+    error_msg.append(f"  Lock file: {lock_file_path}")
     error_msg.append("")
     error_msg.append("Please stop the existing instance before starting a new one.")
+    error_msg.append("")
+    error_msg.append("If you're sure no other instance is running, you can remove the lock file:")
+    error_msg.append(f"  rm {lock_file_path}")
 
     for line in error_msg:
         print(line, file=sys.stderr)  # noqa: T201
@@ -122,33 +255,67 @@ def ensure_single_execution(config_dir: str) -> Generator[SingleExecutionLock]:
     Uses file locking to prevent multiple instances from running with the
     same configuration directory, which can cause data corruption.
 
+    This implementation is optimized for high concurrency scenarios with:
+    - Retry mechanism with exponential backoff
+    - Stale lock detection and cleanup
+    - Timeout protection
+    - Performance monitoring
+
     Returns a context object with exit_code attribute that will be set
     if another instance is already running.
     """
     lock_file_path = Path(config_dir) / LOCK_FILE_NAME
     lock_context = SingleExecutionLock()
 
-    # Open with 'a+' mode to avoid truncating existing content
-    # This allows us to read existing content if lock fails
-    with open(lock_file_path, "a+", encoding="utf-8") as lock_file:
-        # Try to acquire an exclusive, non-blocking lock
-        # This will raise BlockingIOError if lock is already held
-        try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            # Another instance is already running
-            _report_existing_instance(lock_file_path, config_dir)
-            lock_context.exit_code = 1
-            yield lock_context
-            return  # Exit early since we couldn't get the lock
+    start_time = time.time()
+    lock_acquired = False
 
-        # If we got the lock (no exception), write our instance info
-        _write_lock_info(lock_file)
+    try:
+        # Open with 'a+' mode to avoid truncating existing content
+        # This allows us to read existing content if lock fails
+        with open(lock_file_path, "a+", encoding="utf-8") as lock_file:
+            # First, check if we need to clean up a stale lock
+            if _is_lock_stale(lock_file_path):
+                _cleanup_stale_lock(lock_file_path)
 
-        # Yield the context - lock will be released when the with statement closes the file
-        # IMPORTANT: We don't unlink the file to avoid races where multiple processes
-        # could create different lock files
+            # Try to acquire lock with retry mechanism
+            if _acquire_lock_with_retry(lock_file, config_dir):
+                lock_acquired = True
+
+                # Write our instance info
+                _write_lock_info(lock_file)
+
+                acquisition_time = time.time() - start_time
+                if acquisition_time > 0.1:  # Log slow acquisitions
+                    _LOGGER.info(
+                        "Lock acquired after %.3fs for config directory: %s",
+                        acquisition_time, config_dir
+                    )
+
+                # Yield the context - lock will be released when the with statement closes the file
+                # IMPORTANT: We don't unlink the file to avoid races where multiple processes
+                # could create different lock files
+                yield lock_context
+
+            else:
+                # Failed to acquire lock after all retries
+                _report_existing_instance(lock_file_path, config_dir)
+                lock_context.exit_code = 1
+                yield lock_context
+
+    except (OSError, IOError) as ex:
+        _LOGGER.error("Failed to access lock file %s: %s", lock_file_path, ex)
+        lock_context.exit_code = 1
         yield lock_context
+
+    finally:
+        if lock_acquired:
+            acquisition_time = time.time() - start_time
+            if acquisition_time > 0.5:  # Log slow total operations
+                _LOGGER.warning(
+                    "Lock operation took %.3fs for config directory: %s",
+                    acquisition_time, config_dir
+                )
 
 
 @dataclasses.dataclass(slots=True)

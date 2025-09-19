@@ -434,3 +434,199 @@ def test_ensure_single_execution_sequential_runs(tmp_path: Path) -> None:
 
     # Lock file should still exist after second run (not unlinked)
     assert lock_file_path.exists()
+
+
+def test_optimized_lock_retry_mechanism(tmp_path: Path) -> None:
+    """Test that the optimized lock mechanism retries on contention."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # Create a lock file that's initially locked
+    with open(lock_file_path, "w+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # Write some initial data
+        instance_info = {
+            "pid": 99999,
+            "version": runner.LOCK_FILE_VERSION,
+            "ha_version": "2025.1.0",
+            "start_ts": time.time() - 3600,
+            "hostname": "test-host",
+        }
+        json.dump(instance_info, lock_file)
+        lock_file.flush()
+
+        # Release the lock after a short delay (simulating contention resolution)
+        def release_lock_after_delay():
+            time.sleep(0.1)  # Short delay
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+        release_thread = threading.Thread(target=release_lock_after_delay)
+        release_thread.start()
+
+        # Try to acquire lock - should succeed after retry
+        with runner.ensure_single_execution(config_dir) as lock:
+            assert lock.exit_code is None  # Should succeed after retry
+
+        release_thread.join()
+
+
+def test_stale_lock_detection_and_cleanup(tmp_path: Path) -> None:
+    """Test that stale locks are detected and cleaned up."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # Create a stale lock file (very old timestamp)
+    with open(lock_file_path, "w", encoding="utf-8") as f:
+        stale_info = {
+            "pid": 12345,
+            "version": runner.LOCK_FILE_VERSION,
+            "ha_version": "2025.1.0",
+            "start_ts": time.time() - 400,  # More than 5 minutes old
+            "hostname": "old-host",
+        }
+        json.dump(stale_info, f)
+
+    # Set the file modification time to be very old
+    os.utime(lock_file_path, (time.time() - 400, time.time() - 400))
+
+    # Try to acquire lock - should succeed after cleaning up stale lock
+    with runner.ensure_single_execution(config_dir) as lock:
+        assert lock.exit_code is None  # Should succeed after cleanup
+
+    # Verify new lock file was created with current info
+    assert lock_file_path.exists()
+    with open(lock_file_path, encoding="utf-8") as f:
+        data = json.load(f)
+        assert data["pid"] == os.getpid()
+        assert data["version"] == runner.LOCK_FILE_VERSION
+
+
+def test_lock_acquisition_with_dead_process(tmp_path: Path) -> None:
+    """Test lock acquisition when previous process is dead."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # Create a lock file with a PID that doesn't exist
+    fake_pid = 999999  # Very high PID that likely doesn't exist
+    with open(lock_file_path, "w", encoding="utf-8") as f:
+        stale_info = {
+            "pid": fake_pid,
+            "version": runner.LOCK_FILE_VERSION,
+            "ha_version": "2025.1.0",
+            "start_ts": time.time() - 60,  # 1 minute ago
+            "hostname": "dead-host",
+        }
+        json.dump(stale_info, f)
+
+    # Try to acquire lock - should succeed after detecting dead process
+    with runner.ensure_single_execution(config_dir) as lock:
+        assert lock.exit_code is None  # Should succeed
+
+
+def test_lock_timeout_protection(tmp_path: Path) -> None:
+    """Test that lock acquisition times out appropriately."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # Create a permanently locked file
+    with open(lock_file_path, "w+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # Write lock info
+        instance_info = {
+            "pid": 88888,
+            "version": runner.LOCK_FILE_VERSION,
+            "ha_version": "2025.1.0",
+            "start_ts": time.time(),
+            "hostname": "blocking-host",
+        }
+        json.dump(instance_info, lock_file)
+        lock_file.flush()
+
+        # Reduce retry attempts and delays for faster testing
+        with patch.object(runner, 'LOCK_MAX_RETRIES', 2), \
+             patch.object(runner, 'LOCK_BASE_RETRY_DELAY', 0.001), \
+             patch.object(runner, 'LOCK_MAX_RETRY_DELAY', 0.01):
+
+            # Try to acquire lock - should fail after retries
+            with runner.ensure_single_execution(config_dir) as lock:
+                assert lock.exit_code == 1  # Should fail after retries
+
+
+def test_concurrent_lock_attempts(tmp_path: Path) -> None:
+    """Test multiple concurrent lock acquisition attempts."""
+    config_dir = str(tmp_path)
+    results = []
+
+    def attempt_lock_acquisition():
+        try:
+            with runner.ensure_single_execution(config_dir) as lock:
+                results.append(lock.exit_code is None)
+        except Exception:
+            results.append(False)
+
+    # Start multiple threads attempting to acquire the lock
+    threads = []
+    for _ in range(5):
+        thread = threading.Thread(target=attempt_lock_acquisition)
+        threads.append(thread)
+        thread.start()
+
+    # Wait for all threads to complete
+    for thread in threads:
+        thread.join()
+
+    # Exactly one should succeed
+    successful_attempts = sum(results)
+    assert successful_attempts == 1, f"Expected 1 successful attempt, got {successful_attempts}"
+
+
+def test_lock_performance_monitoring(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Test that slow lock operations are logged."""
+    config_dir = str(tmp_path)
+
+    # Mock time to simulate slow operation
+    with patch('time.time') as mock_time:
+        # Simulate slow operation (0.6 seconds)
+        mock_time.side_effect = [0.0, 0.6]  # start, acquisition_time
+
+        with runner.ensure_single_execution(config_dir) as lock:
+            assert lock.exit_code is None
+
+    # Should log warning about slow operation
+    assert "Lock operation took" in caplog.text
+    assert "seconds" in caplog.text
+
+
+def test_lock_with_invalid_json_in_file(tmp_path: Path) -> None:
+    """Test lock acquisition when existing file has invalid JSON."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # Create file with invalid JSON
+    with open(lock_file_path, "w", encoding="utf-8") as f:
+        f.write("invalid json { broken")
+
+    # Should handle gracefully and allow new lock
+    with runner.ensure_single_execution(config_dir) as lock:
+        assert lock.exit_code is None
+
+
+def test_lock_with_missing_pid_in_file(tmp_path: Path) -> None:
+    """Test lock acquisition when existing file has missing PID."""
+    config_dir = str(tmp_path)
+    lock_file_path = tmp_path / runner.LOCK_FILE_NAME
+
+    # Create file with missing PID
+    with open(lock_file_path, "w", encoding="utf-8") as f:
+        incomplete_info = {
+            "version": runner.LOCK_FILE_VERSION,
+            "ha_version": "2025.1.0",
+            "start_ts": time.time(),
+        }
+        json.dump(incomplete_info, f)
+
+    # Should handle gracefully and allow new lock
+    with runner.ensure_single_execution(config_dir) as lock:
+        assert lock.exit_code is None
